@@ -242,8 +242,14 @@ Five things the numbers say, not all of them obvious beforehand:
   each; the board's length sets the number of steps and nothing batches across them. A *wider*
   search costs far less than a *longer* board.
 
-This section is a measurement, not a plan. Nothing has been optimized yet, and the point of writing
-the numbers down is that the next change can be checked against them.
+Those are the numbers *before* anything was changed, which is what makes them worth writing down:
+every optimization from here is checked against them. The first two came straight off this list and
+cost no search quality at all — the prompt's KV cache is now computed once a turn and reused by
+every call in it, with the examples' part computed once a game (`LLMSolver.warm_prompt`,
+`prompt_parts`, `config.PROMPT_CACHE`), and the answers carried from last turn go through
+`score_many` in one batch instead of one full pass each. `PROMPT_CACHE = 0` restores the old path
+for comparing against the table above; reusing a cache moves an answer's log-probability by ~2e-5,
+the same tokens through differently shaped matmuls.
 
 ## 10. What this is not
 

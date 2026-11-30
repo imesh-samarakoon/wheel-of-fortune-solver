@@ -192,20 +192,20 @@ def called_line(board: Board) -> str:
     return f"Called: {' '.join(sorted(board.called))}" + (f" (not in puzzle: {' '.join(missed)})" if missed else "")
 
 
-def build_prompt(clue: Clue, board: Board | None = None, examples: list[Puzzle] = (),
+def prompt_parts(clue: Clue, board: Board | None = None, examples: list[Puzzle] = (),
                  style: str = "title", show_board: bool = True,
-                 example_called: list[frozenset[str]] | None = None, show_called: bool = False) -> str:
-    """The text the model continues. Ends in "Answer:"; the model writes " <answer>\\n".
+                 example_called: list[frozenset[str]] | None = None,
+                 show_called: bool = False) -> tuple[str, str]:
+    """``build_prompt``'s text in two parts: (the header and worked examples, this puzzle's block).
 
-    ``show_board``: include the board ("Board: ____ _________") for the examples and the target.
-    The board constraint is enforced during the search either way; showing it lets the model plan
-    ahead (it knows the next word must be 9 letters before it starts it). Note that the model is
-    weak at counting underscores, so this helps less than you'd hope.
+    They concatenate to the prompt exactly, and the split is where it is for a reason: as a game
+    goes on only the second part changes (the board line and "Called:"), while the first is the
+    same text every turn. So the first part can be put through the model once and its KV cache
+    extended each turn, instead of the whole prompt being re-run every time
+    (``LLMSolver.warm_prompt``). The exception is ``example_reveals(mode="same")``, which rewrites
+    the examples' boards every turn too.
 
-    ``example_called``: for each example, the letters its board shows as called (see
-    ``example_reveals``); default none, i.e. blank example boards.
-    ``show_called``: add a "Called: A E T (not in puzzle: B)" line under any board with letters
-    called, so the model is told which letters are out, not only which are showing.
+    The arguments are ``build_prompt``'s, which documents them.
     """
     def block(c: Clue, b: Board | None, answer: str | None) -> list[str]:
         lines = [f"Category: {c.category}"]
@@ -228,8 +228,31 @@ def build_prompt(clue: Clue, board: Board | None = None, examples: list[Puzzle] 
     lines = [PROMPT_HEADER, ""]
     for ex, called in zip(examples, example_called):
         lines += block(ex.clue, ex.board(set(called)), ex.answer) + [""]
-    lines += block(clue, board, None)
-    return "\n".join(lines)
+    # "\n".join(a + b) == "\n".join(a) + "\n" + "\n".join(b),
+    # so these two parts really do concatenate to exactly the prompt
+    return "\n".join(lines) + "\n", "\n".join(block(clue, board, None))
+
+
+def build_prompt(clue: Clue, board: Board | None = None, examples: list[Puzzle] = (),
+                 style: str = "title", show_board: bool = True,
+                 example_called: list[frozenset[str]] | None = None, show_called: bool = False) -> str:
+    """The text the model continues. Ends in "Answer:"; the model writes " <answer>\\n".
+
+    ``show_board``: include the board ("Board: ____ _________") for the examples and the target.
+    The board constraint is enforced during the search either way; showing it lets the model plan
+    ahead (it knows the next word must be 9 letters before it starts it). Note that the model is
+    weak at counting underscores, so this helps less than you'd hope.
+
+    ``example_called``: for each example, the letters its board shows as called (see
+    ``example_reveals``); default none, i.e. blank example boards.
+    ``show_called``: add a "Called: A E T (not in puzzle: B)" line under any board with letters
+    called, so the model is told which letters are out, not only which are showing.
+
+    ``prompt_parts`` is the same text, split into the part that stays the same all game and
+    the part that changes, which is what lets a turn reuse the prompt's KV cache.
+    """
+    return "".join(prompt_parts(clue, board, examples, style=style, show_board=show_board,
+                                example_called=example_called, show_called=show_called))
 
 
 # --- results -------------------------------------------------------------------------------------
@@ -509,6 +532,12 @@ class LLMSolver:
         # beam search, sampling and score_many: keep one copy of the prompt in the KV cache for every row, not
         # one each (``share_prompt_cache``). False = the plain cache, for comparison; same results, more memory.
         self.share_prompt = True
+        # How many prompts' KV caches to keep, so a turn runs the prompt through the model once instead of
+        # once per call (``_start``, ``warm_prompt``): with the 1.5B model a ~240-token prompt is 13.8 MB and
+        # ~1.8s to compute but 3ms to copy. 2 = this turn's prompt and the part shared by every turn.
+        # 0 = keep nothing, i.e. what every call did before: the same numbers, bit for bit.
+        self.prompt_cache = 2
+        self._prompts: dict[str, tuple] = {}  # prompt -> (log-probs after it, its KV cache), oldest first
 
     # vocabulary ----------------------------------------------------------------------------------
 
@@ -592,13 +621,84 @@ class LLMSolver:
             with self.torch.no_grad():
                 return self.model(token_ids, **kwargs)
 
-    def _start(self, prompt: str):
-        """Run the prompt once: (log-probs of the first answer token [1, vocab], KV cache)."""
+    def _encode_prompt(self, prompt: str, shared: str | None = None):
+        """Run ``prompt``: (log-probs of the first answer token [1, vocab], its KV cache).
+
+        ``shared``: a start of ``prompt`` whose cache is already kept (``prompt_parts``' first part,
+        the same every turn) -- then only the rest of the prompt runs, which is a few dozen tokens
+        instead of a few hundred. Ignored unless the tokenizer splits ``prompt`` there exactly, so
+        the answers are always scored on the tokens the model would have been given anyway.
+        """
+        torch = self.torch
+        ids = self._encode(prompt)
+        start = self._prompts.get(shared) if shared else None
+        if start is not None:
+            shared_ids = self._encode(shared)
+            n = shared_ids.shape[1]
+            if ids.shape[1] > n and torch.equal(ids[:, :n], shared_ids):  # else the tokenizer merged the cut
+                with timing.span("the rest of the prompt through the model") as t:
+                    t.count(prompt_tokens=ids.shape[1] - n, shared_tokens=n)
+                    cache = copy.deepcopy(start[1])
+                    out = self._run(ids[:, n:], use_cache=True, **{self._cache_kw(): cache})
+                    return torch.log_softmax(out.logits[:, -1].float(), dim=-1), self._cache_of(out)
         with timing.span("the prompt through the model") as t:
-            ids = self._encode(prompt)
             t.count(prompt_tokens=ids.shape[1])
             out = self._run(ids, use_cache=True)
-            return self.torch.log_softmax(out.logits[:, -1].float(), dim=-1), self._cache_of(out)
+            return torch.log_softmax(out.logits[:, -1].float(), dim=-1), self._cache_of(out)
+
+    def _kept(self, prompt: str, shared: str | None = None) -> tuple:
+        """The kept (log-probs, KV cache) for ``prompt``, computed and kept if it isn't already.
+
+        What this returns is the solver's own master copy, which is never handed to a caller:
+        everything downstream writes into the cache it is given (``share_prompt_cache``,
+        ``batch_repeat_interleave``, ``reorder_cache``, the model appending tokens), so a caller
+        always gets a copy of this instead (``_start``).
+        """
+        hit = self._prompts.get(prompt)
+        if hit is not None:
+            self._prompts[prompt] = hit = self._prompts.pop(prompt)  # used most recently: evict it last
+            return hit
+        hit = self._encode_prompt(prompt, shared)
+        while len(self._prompts) >= self.prompt_cache:
+            self._prompts.pop(next(iter(self._prompts)))
+        self._prompts[prompt] = hit
+        return hit
+
+    def _start(self, prompt: str, shared: str | None = None):
+        """(log-probs of the first answer token [1, vocab], KV cache) for ``prompt``.
+
+        The cache is the caller's to write into. With ``prompt_cache`` on, the prompt is only put
+        through the model the first time a turn asks for it and every later call gets a copy of
+        that cache, which costs milliseconds against a second or more (``warm_prompt``).
+        """
+        if not self.prompt_cache:
+            return self._encode_prompt(prompt, shared)
+        logp, cache = self._kept(prompt, shared)
+        with timing.span("copy the prompt's cache"):
+            return logp, copy.deepcopy(cache)
+
+    def warm_prompt(self, prompt: str, shared: str | None = None) -> None:
+        """Put ``prompt``'s KV cache in the solver's cache, ready for this turn's calls to copy.
+
+        A turn asks the model for the same prompt several times -- the beam search, the fill pass's
+        ``score_many``, each ``score`` -- and each of those would otherwise run the whole prompt
+        again. Call this once when the turn's prompt is built and they all reuse one cache.
+
+        ``shared``: the part of ``prompt`` that will be the same next turn as well (the header and
+        the worked examples: ``prompt_parts``). It is kept too, so every later turn only runs its
+        own block. That costs one extra pass on the first turn and saves most of one on every turn
+        after it, so pass it when the examples don't change, and leave it out when they do
+        (``example_reveals(mode="same")``).
+        """
+        if not self.prompt_cache or prompt in self._prompts:
+            return
+        if shared and shared != prompt:
+            self._kept(shared)
+        self._kept(prompt, shared)
+
+    def forget_prompts(self) -> None:
+        """Drop the kept prompt caches (a few MB each; a new game's prompts replace them anyway)."""
+        self._prompts.clear()
 
     def _step(self, token_ids, cache):
         """Feed one token per row: (log-probs of the next token [rows, vocab], cache)."""
@@ -642,23 +742,15 @@ class LLMSolver:
         return TokenTable(prefix, rows, float(torch.logsumexp(logp[legal], 0).exp()), top_fit,
                           ends_here=pos == len(template))
 
-    @timing.timed("score one answer")
     def score(self, prompt: str, board: Board, text: str, case: str | None = None) -> Path:
         """Force the model to write ``text`` (e.g. the true answer): its probability, token by token.
 
         ``case`` only changes each step's fit mass (which tokens count as fitting), not the score.
 
-        One answer, one pass of the whole prompt: ``score_many`` does the prompt once for a batch.
+        One answer through ``score_many``, which runs the prompt (or reuses its cache) and then only
+        the answer's own tokens. Hand it every answer you have instead, if you have several.
         """
-        torch = self.torch
-        p_ids = self._encode(prompt)
-        a_ids = self._encode(" " + text)
-        ids = torch.cat([p_ids, a_ids], dim=1)
-        with torch.no_grad():
-            logp = torch.log_softmax(self._run(ids).logits[0].float(), dim=-1)
-        n_prompt = p_ids.shape[1]
-        with timing.span("read the scores", answers=1):
-            return self._forced_path(text, a_ids[0].tolist(), logp[n_prompt - 1:], self.legal_ids(board, case))
+        return self.score_many(prompt, board, [text], case=case)[0]
 
     def _forced_path(self, text: str, token_ids: list[int], logp, legal) -> Path:
         """``text`` written as ``token_ids``; ``logp[k]`` = log-probs of token k (``logp[len]`` = after the last)."""

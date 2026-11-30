@@ -470,9 +470,9 @@ class LLMTurnSolver:
                  judge=None, judge_weight: float = 1.0, judge_prior_unknown: float = 0.1,
                  judge_real_rate: float | dict[str, float] | None = None, unknown_letters=None):
         from .judge import candidate_letters
-        from .search import build_prompt, example_reveals, styled
+        from .search import example_reveals, prompt_parts, styled
 
-        self._build_prompt, self._styled, self._reveals = build_prompt, styled, example_reveals
+        self._prompt_parts, self._styled, self._reveals = prompt_parts, styled, example_reveals
         self.example_reveal, self.show_called, self.reveal_seed = example_reveal, show_called, reveal_seed
         self.solver, self.clue, self.examples = solver, clue, list(examples)
         self.beams, self.keep, self.max_per_first_word = beams, keep, max_per_first_word
@@ -545,16 +545,30 @@ class LLMTurnSolver:
             out["truth_score"] = scores.get(normalize(self.truth))
         return new, out
 
-    def prompt(self, board: Board) -> str:
+    def prompt_parts(self, board: Board) -> tuple[str, str]:
+        """This turn's prompt as (the part every turn shares, this board's own block).
+
+        ``search.prompt_parts``: the two concatenate to the prompt. The first part is the header and
+        the worked examples, which only change from turn to turn with ``example_reveal="same"``, so
+        its KV cache can be computed once a game and extended each turn (``LLMSolver.warm_prompt``).
+        """
         called = self._reveals(self.examples, board, self.example_reveal, self.reveal_seed)
-        return self._build_prompt(self.clue, board, self.examples, style=self.style, show_board=self.show_board,
+        return self._prompt_parts(self.clue, board, self.examples, style=self.style, show_board=self.show_board,
                                   example_called=called, show_called=self.show_called)
+
+    def prompt(self, board: Board) -> str:
+        return "".join(self.prompt_parts(board))
 
     def __call__(self, board: Board) -> tuple[AnswerPosterior, dict]:
         t0 = time.perf_counter()
         with timing.span("build the prompt") as t:
-            prompt = self.prompt(board)
+            shared, block = self.prompt_parts(board)
+            prompt = shared + block
             t.count(characters=len(prompt))
+        # Every call below asks the model for this same prompt, so put it through the model once and
+        # let them copy its KV cache. ``shared`` is only worth keeping when it really is the same
+        # next turn, which ``example_reveal="same"`` (it rebuilds the examples' boards) is not.
+        self.solver.warm_prompt(prompt, shared=None if self.example_reveal == "same" else shared)
         beam = self.solver.beam_search(prompt, board, beams=self.beams, keep=self.keep,
                                        max_per_first_word=self.max_per_first_word, case=self.case,
                                        expand=self.expand)
@@ -562,8 +576,8 @@ class LLMTurnSolver:
             carried = self._carried(board, set(beam.answer_logweights()))
             t.count(answers=len(carried))
             if carried:  # add them as if the search had found them: same score, the model's log P
-                beam.paths += [self.solver.score(prompt, board, self._styled(a, self.style), self.case)
-                               for a in carried]
+                beam.paths += self.solver.score_many(prompt, board, [self._styled(a, self.style) for a in carried],
+                                                     case=self.case)
         filled, fill_info = [], None
         if self.fill_slots is not None:  # also scored whole: the model's full log P
             t_fill = time.perf_counter()

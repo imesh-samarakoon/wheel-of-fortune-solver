@@ -30,6 +30,17 @@ MODEL = "Qwen/Qwen2.5-1.5B"
 # None = CUDA if you have it, else Apple Silicon ("mps"), else CPU. Force it with "cpu"/"cuda"/"mps".
 DEVICE = None
 
+# How many prompts' KV caches the model keeps. A turn asks the model for the same prompt several
+# times — the beam search, the fill pass, every answer carried from last turn — and each of those
+# used to put the whole prompt through the model again: measured at 1.8 s a time with the 1.5B model
+# against 3 ms to copy a cache it already has. 2 keeps this turn's prompt and the part every turn
+# shares (the header and the worked examples), so each turn only runs its own board line.
+# The cost is memory: ~14 MB per prompt for the 1.5B model in float32, on the GPU if you have one.
+# 0 = run the prompt again for every call, as it did before this was here. Reusing a cache changes
+# the answers' log-probabilities by ~2e-5 (the same tokens, in differently shaped matmuls), so 0 is
+# also the setting that reproduces numbers measured before it, bit for bit.
+PROMPT_CACHE = 2
+
 # =====================================================================================
 # 2. THE PUZZLES AND THE PROMPT
 # =====================================================================================
@@ -239,6 +250,7 @@ def load_model(quiet: bool = False):
     if not quiet:
         print(f"loading {MODEL} ...", flush=True)
     solver = LLMSolver(MODEL, device=DEVICE)
+    solver.prompt_cache = PROMPT_CACHE
     if not quiet:
         print(f"{solver.model_name} on {solver.device}: {len(solver.token_text):,} of its tokens can appear "
               f"inside an answer, {len(solver.end_ids)} can end one")
@@ -363,7 +375,7 @@ def status() -> None:
         line("puzzles", "FAILED", str(e))
 
     print("\n── SETTINGS " + "─" * 68)
-    for name in ("MODEL", "DEVICE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
+    for name in ("MODEL", "DEVICE", "PROMPT_CACHE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
                  "EXAMPLE_REVEAL", "SHOW_CALLED", "BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP",
                  "CASE", "POLICY", "KIND", "CARRY", "FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS",
                  "FILL_MIN_CONFIDENCE",
