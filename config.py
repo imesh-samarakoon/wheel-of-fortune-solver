@@ -212,7 +212,11 @@ JUDGE_REAL_RATE = None
 # The number to beat is the show's: a contestant calls a letter in about 3-5 seconds. Nothing can
 # be optimized before it is measured, and "it must be the model" is a guess until the report says
 # so. Timing costs about a microsecond per step, i.e. nothing it could distort.
-TIMING = True
+#
+# Off by default: it is for working on speed, not for watching a puzzle being solved. On, every turn
+# also says how long it and its slower steps took, and each game ends with the full breakdown.
+# `play.py --timing` turns it on for one run, `--no-timing` off again.
+TIMING = False
 
 # How many levels of the step tree to print. None = all of them; 2 is the overview (per turn, then
 # the big steps); 3 adds what each of those is made of.

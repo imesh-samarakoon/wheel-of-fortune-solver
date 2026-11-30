@@ -171,7 +171,8 @@ from wof.calling import play_letters
 judge = config.make_judge()
 look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab, truth=truth)
 first_lap = len(timing.TIMER.laps)   # the game's turns start here (the cells above are timed too)
-game = play_letters(puzzle.answer, look, start=board, on_turn=show.print_turn, **config.play_kwargs())
+game = play_letters(puzzle.answer, look, start=board, **config.play_kwargs(),
+                    on_turn=lambda turn: show.print_turn(turn, timing=config.TIMING))
 
 # %% ... the whole game in one table
 show.print_game(game)
@@ -182,14 +183,14 @@ show.print_letter_history(game)
 # %% ... one turn in full (by default the turn the answer first came out on top)
 TURN = game.right_from() or 0
 
-show.print_turn(game.turns[TURN], n_answers=10, n_letters=26)
+show.print_turn(game.turns[TURN], n_answers=10, n_letters=26, timing=config.TIMING)
 
-# %% STEP 10: WHERE THE SECONDS WENT
-# A contestant on the show calls a letter in about 3-5 seconds. Every step above was timed
-# (`wof/timing.py`), so this is the whole game broken down: a line per turn, then every step of
-# every turn added up — how much of it was the model's own forward passes (`forward`) and how much
-# was the Python around them, and how many passes it took to get there. Read `self` as "time this
-# step spent on its own, not in the steps below it".
+# %% STEP 10: WHERE THE SECONDS WENT  (needs config.TIMING = True, which is off by default)
+# A contestant on the show calls a letter in about 3-5 seconds. With timing on, every step above is
+# measured (`wof/timing.py`) and this is the whole game broken down: a line per turn, then every
+# step of every turn added up — how much was the model's own forward passes (`forward`) and how
+# much the Python around them. Read `self` as "the time this step spent on its own, not in the
+# steps below it".
 #
 # Settings: config.TIMING (off = nothing is measured), TIMING_DEPTH (levels printed),
 # TIMING_MIN_SECONDS. `game.turns[i].info["timing"]` is one turn's own tree, if you want to dig.

@@ -8,7 +8,7 @@
     python play.py --answer "A WISH COME TRUE" --category PHRASE
     python play.py --called RSTLNE          start from a board that already shows R S T L N E
     python play.py --batch 10               play ten puzzles and print one row each
-    python play.py --no-timing              skip the "where the seconds went" report
+    python play.py --timing                 also time every step and print where the seconds went
 
 Each turn the solver re-runs the model on the current board, prints what it believes, and either
 calls a letter or solves. Settings (model, search width, which letter policy, whether the answer
@@ -72,8 +72,11 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
     look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab,
                               truth=puzzle.answer if args.score_truth else None)
     t0 = time.time()
+    def on_turn(turn):
+        show.print_turn(turn, timing=config.TIMING)
+
     game = play_letters(puzzle.answer, look, start=board,
-                        on_turn=None if args.quiet else show.print_turn, **config.play_kwargs())
+                        on_turn=None if args.quiet else on_turn, **config.play_kwargs())
     if args.quiet:
         from wof.calling import game_summary
         r = game_summary(game)
@@ -114,13 +117,15 @@ def main(argv=None) -> None:
     ap.add_argument("--no-judge", action="store_true", help="play without the answer judge")
     ap.add_argument("--no-fill", action="store_true", help="skip the fill-one-word pass (faster)")
     ap.add_argument("--quiet", action="store_true", help="one line per game instead of every turn")
+    ap.add_argument("--timing", dest="timing", action="store_true", default=None,
+                    help="time every step, show each turn's seconds and print the breakdown at the end")
     ap.add_argument("--no-timing", dest="timing", action="store_false",
-                    help="don't time every step or print the timing report (config.TIMING)")
+                    help="don't, whatever config.TIMING says")
     ap.add_argument("--no-score-truth", dest="score_truth", action="store_false",
                     help="don't also score the true answer each turn (it never changes a call)")
     args = ap.parse_args(argv)
-    if not args.timing:
-        config.TIMING = False
+    if args.timing is not None:
+        config.TIMING = args.timing
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
 
     puzzles = config.puzzles()

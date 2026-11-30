@@ -6,13 +6,30 @@ It does this by calculating **probabilities for every letter**, deciding which o
 
 EXAMPLE:
 ```
-── TURN 3   __A__ _A__ ──────────────────────────────────────────────────────────
-called so far: A E R   (not in puzzle: E R)   7 letters hidden
-58 candidate answers, entropy 3.06 bits   (4.8s)
-top answers  : BLACK JACK 29.8% · SMALL TALK 26.8% · BLACK CATS 8.1% · BLANK WALL 6.6%
-P(in puzzle) : L 100%  K 98.6%  B 71.7%  C 63.7%  S 43.7%  T 36.7%  M 31.9%  J 29.8%
-solve signal : 0.083  (lower = surer; it guesses at or below the threshold)
-=> calls L  (it said 100.0% in puzzle, expected 1.78x)  ...  appears 3x
+── TURN 3 ──────────────────────────────────────────────────────────────────────
+Board:   __A__ _A__   7 letters hidden
+Called:  A E R        not in puzzle: E R
+
+Model's top answers, and probabilities:   (58 candidates, 3.06 bits)
+   BLACK JACK        29.8%  ██████
+   SMALL TALK        26.8%  █████▍                 <- the true answer
+   BLACK CATS         8.1%  █▋
+   BLANK WALL         6.6%  █▍
+
+Letter probabilities:
+   L                100.0%  ████████████████████
+   K                 98.6%  ███████████████████▊
+   B                 71.7%  ██████████████▍
+   C                 63.7%  ████████████▊
+   S                 43.7%  ████████▊
+   T                 36.7%  ███████▍
+   M                 31.9%  ██████▍
+   J                 29.8%  ██████
+
+Decision: calls L
+   Sureness: solve signal 0.083   (lower = surer; it guesses at or below the threshold)
+   Expected: 1.78 occurrences   (100.0% to be in the puzzle)
+   Reality:  appears 3x
 ```
 
 One turn later it solved it: `SMALL TALK`, taking a total of four turns.
@@ -56,7 +73,7 @@ cd wheel-of-fortune-solver
 python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt                        # pulls in PyTorch
 python config.py                                       # prints every setting and what's missing
-python -m pytest -q                                    # 108 tests, no model or network needed
+python -m pytest -q                                    # 121 tests, no model or network needed
 ```
 
 The first solver run downloads the model itself (~3 GB for the 1.5B default) into
@@ -109,8 +126,10 @@ three times faster, and wrong in more interesting ways.
 
 ### Where the seconds go
 
-On the show a contestant calls a letter in about **3-5 seconds**, so every step of every turn is
-timed (`wof/timing.py`) and each game ends with the breakdown: a line per turn, then every step of
+On the show a contestant calls a letter in about **3-5 seconds**, so every step of every turn can be
+timed (`wof/timing.py`). It is off by default, since it is for working on speed rather than for
+watching a puzzle being solved; with `config.TIMING = True` (or `play.py --timing`) each turn also
+says how long it took, and the game ends with the breakdown — a line per turn, then every step of
 every turn added up, with the model's own forward passes separated from the Python around them.
 
 ```
@@ -141,8 +160,8 @@ the model is never hidden inside it. [`docs/how-it-works.md`](docs/how-it-works.
 reads the numbers above, and what the first two optimizations off them did: keeping the prompt's KV
 cache and batching the answers carried between turns took a 7-turn game from 221 s to 156 s without
 changing a single probability (`config.PROMPT_CACHE`). `config.TIMING = False` (or
-`play.py --no-timing`) turns the report off, `TIMING_DEPTH` and `TIMING_MIN_SECONDS` shorten it, and
-`game.turns[i].info["timing"]` is one turn's own tree if you want the numbers rather than the
+`play.py --no-timing`) is the default, `TIMING_DEPTH` and `TIMING_MIN_SECONDS` shorten the report,
+and `game.turns[i].info["timing"]` is one turn's own tree if you want the numbers rather than the
 printout.
 
 ## Reading the code
@@ -176,7 +195,7 @@ wof/
   show.py            every printout
 data/puzzles.json    101 puzzles to play + 208 kept aside as prompt examples
 data/words.txt       43,653 common English words, for filling a single open board word
-tests/               108 tests, no model needed
+tests/               121 tests, no model needed
 ```
 
 ## Caveats
