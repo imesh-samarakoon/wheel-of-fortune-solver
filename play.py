@@ -82,8 +82,10 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
     def on_turn(turn):
         spin.stop()
         show.print_turn(turn, timing=config.TIMING)
+        if turn.guess_correct or turn.board.solved:
+            return  # the game ended on this turn, so don't announce a turn that never comes
         next_board = turn.board.reveal(turn.called, puzzle.answer) if turn.called else turn.board
-        spin.label = f"turn {turn.number + 2}: the model is reading {next_board.template}"
+        spin.label = f"turn {turn.number + 1}: the model is reading {next_board.template}"
         spin.start()
 
     if args.quiet:  # one line per game, so one spinner for the whole game

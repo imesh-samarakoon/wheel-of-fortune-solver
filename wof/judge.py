@@ -40,7 +40,7 @@ the judge: the judge then changes which letter is called only by reweighting the
 never through the stand-in. The first version used English letter frequencies over the hidden
 slots (``english_letters``, still available); those ignore the board (a slot in "THIN_" is
 treated like any other), pushed common letters up, and flipped a real game's call from H to A
-on turn 2 ("Keeping The Main Thing The Main Thing"), sending it down a slower path.
+on turn 3 ("Keeping The Main Thing The Main Thing"), sending it down a slower path.
 
 **Calibrating ``real_rate``** (``calibrate_real_rate``): ask the judge about a sample of real
 answers from past puzzles and use the average of q ** weight. The first guess, 0.9, was too

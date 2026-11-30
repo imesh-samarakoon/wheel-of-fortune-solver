@@ -474,12 +474,12 @@ def print_game(game) -> None:
               + (f" ({', '.join(game.wrong_guesses)})" if game.wrong_guesses else ""))
     found = game.first_found()
     print("truth first among the candidates : "
-          + ("never" if found is None else f"turn {found} ({game.turns[found].letters_before} letters called)"))
+          + ("never" if found is None else f"turn {found} ({game.turn(found).letters_before} letters called)"))
     right = game.right_from()
     print("top answer right for good from   : "
           + ("never" if right is None else
-             f"turn {right} ({game.turns[right].letters_before} letters called, "
-             f"{game.turns[right].n_hidden} letters still hidden)"))
+             f"turn {right} ({game.turn(right).letters_before} letters called, "
+             f"{game.turn(right).n_hidden} letters still hidden)"))
     for m in game.milestones():
         if m.turn is None:
             print(f"first >= {m.level:.0%} sure on one answer : never")

@@ -70,7 +70,7 @@ def args(**over):
 def test_a_game_prints_its_turns_and_its_summary(one_puzzle, capsys):
     play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
     out = capsys.readouterr().out
-    assert "── TURN 0 " in out and "GAME SUMMARY" in out and "SMALL TALK" in out
+    assert "── TURN 1 " in out and "GAME SUMMARY" in out and "SMALL TALK" in out
     assert "\r" not in out  # not a terminal, so no spinner was drawn into the output
 
 
@@ -79,8 +79,9 @@ def test_the_spinner_names_the_board_the_model_is_working_on(one_puzzle, monkeyp
     RecordingSpinner.labels = []
     monkeypatch.setattr(term, "Spinner", RecordingSpinner)
     play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
-    assert RecordingSpinner.labels[0] == "turn 1: the model is reading _____ ____"
-    assert RecordingSpinner.labels[1] == "turn 2: the model is reading ___LL __L_"
+    assert RecordingSpinner.labels == ["turn 1: the model is reading _____ ____",
+                                       "turn 2: the model is reading ___LL __L_"]
+    # ... and no "turn 3": the game ended on turn 2, so there is no next board to wait for
 
 
 def test_a_quiet_game_spins_once_with_the_puzzle_on_the_line(one_puzzle, monkeypatch, capsys):

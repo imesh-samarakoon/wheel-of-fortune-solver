@@ -68,10 +68,10 @@ Measured on full games (0.5B, CPU):
 
 | puzzle | search | letters called (misses) | truth first a candidate |
 |---|---|---|---|
-| KEEPING THE MAIN THING… | ranked by token, either case, 32 beams | 24 (14) | turn 23 |
-| KEEPING THE MAIN THING… | by position, title case, 16 beams | 18 (8) | turn 8 |
-| A STITCH IN TIME SAVES NINE | ranked by token | 13 (3) | turn 7 |
-| A STITCH IN TIME SAVES NINE | by position | 10 (0) | turn 3 |
+| KEEPING THE MAIN THING… | ranked by token, either case, 32 beams | 24 (14) | turn 24 |
+| KEEPING THE MAIN THING… | by position, title case, 16 beams | 18 (8) | turn 9 |
+| A STITCH IN TIME SAVES NINE | ranked by token | 13 (3) | turn 8 |
+| A STITCH IN TIME SAVES NINE | by position | 10 (0) | turn 4 |
 
 Position search with 12 beams beat token search with **192** beams, in half the time. The
 comparison rule was the problem, not the beam count.

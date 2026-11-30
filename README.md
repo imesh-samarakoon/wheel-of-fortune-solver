@@ -6,7 +6,7 @@ It does this by calculating **probabilities for every letter**, deciding which o
 
 EXAMPLE:
 ```
-── TURN 3 ──────────────────────────────────────────────────────────────────────
+── TURN 4 ──────────────────────────────────────────────────────────────────────
 Board:   __A__ _A__   7 letters hidden
 Called:  A E R        not in puzzle: E R
 
@@ -32,7 +32,7 @@ Decision: calls L
    Reality:  appears 3x
 ```
 
-One turn later it solved it: `SMALL TALK`, taking a total of four turns.
+One turn later it solved it: `SMALL TALK` — five turns, four letters called.
 
 ## How it works
 
@@ -140,8 +140,8 @@ every turn added up, with the model's own forward passes separated from the Pyth
   the model itself ran 46.1s of that (95%), in 46 forward passes of 1,623 rows (1002ms a pass); the other 2.27s is everything around them.
 
   per turn   (its steps, biggest first, while they are worth 2% of the turn)
-  turn 0   _____ ___ ___     13.5s   beam search 9.61s · the prompt through the model 3.03s · the rest of the prompt through the model 0.68s
-  turn 1   __E__ __E __E     34.8s   fill a word 26.2s · beam search 8.07s
+  turn 1   _____ ___ ___     13.5s   beam search 9.61s · the prompt through the model 3.03s · the rest of the prompt through the model 0.68s
+  turn 2   __E__ __E __E     34.8s   fill a word 26.2s · beam search 8.07s
 
   every step, all 2 turns added up
   step                                         calls     total      self  share      each   counted

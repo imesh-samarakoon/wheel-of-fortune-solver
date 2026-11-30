@@ -181,8 +181,10 @@ spin = term.Spinner(f"turn 1: the model is reading {board.template}")
 def on_turn(turn):   # the loading icon over each turn's silence, erased before the turn is printed
     spin.stop()
     show.print_turn(turn, timing=config.TIMING)
+    if turn.guess_correct or turn.board.solved:
+        return  # the game ended on this turn, so don't announce a turn that never comes
     next_board = turn.board.reveal(turn.called, puzzle.answer) if turn.called else turn.board
-    spin.label = f"turn {turn.number + 2}: the model is reading {next_board.template}"
+    spin.label = f"turn {turn.number + 1}: the model is reading {next_board.template}"
     spin.start()
 
 
@@ -199,9 +201,9 @@ show.print_game(game)
 show.print_letter_history(game)
 
 # %% ... one turn in full (by default the turn the answer first came out on top)
-TURN = game.right_from() or 0
+TURN = game.right_from() or 1   # a turn number: 1 is the first turn of the game
 
-show.print_turn(game.turns[TURN], n_answers=10, n_letters=26, timing=config.TIMING)
+show.print_turn(game.turn(TURN), n_answers=10, n_letters=26, timing=config.TIMING)
 
 # %% STEP 10: WHERE THE SECONDS WENT  (needs config.TIMING = True, which is off by default)
 # A contestant on the show calls a letter in about 3-5 seconds. With timing on, every step above is
