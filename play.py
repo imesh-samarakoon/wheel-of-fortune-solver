@@ -9,12 +9,20 @@
     python play.py --called RSTLNE          start from a board that already shows R S T L N E
     python play.py --batch 10               play ten puzzles and print one row each
     python play.py --verbose                every answer and letter probability, with timing
+    python play.py --no-judge               play without the answer judge
+    python play.py --no-fill                skip the fill-one-word pass
+    python play.py --compare                play it 3 times -- no fill/judge, judge only, fill
+                                             and judge -- and compare turns, mistakes, seconds/turn
+    python play.py --batch 10 --compare      the same comparison, averaged over ten puzzles
 
 By default each turn prints one line: the board, the letters called so far, how many mistakes
 have been made, and what the solver did about it. `--verbose` shows the full picture instead --
 what the solver believes, why, and how long each step took -- and `--quiet` goes the other way,
-one line for the whole game. Settings (model, search width, which letter policy, whether the
-answer judge is on) all live in config.py — `python config.py` prints them and checks your setup.
+one line for the whole game. `--compare` is for measuring the effect of the fill-one-word pass and
+the answer judge: it plays the same puzzle(s) under each combination and prints one row per
+combination, averaged if there's more than one puzzle (pair it with `--batch` for that). Settings
+(model, search width, which letter policy, whether the answer judge is on) all live in config.py —
+`python config.py` prints them and checks your setup.
 """
 
 from __future__ import annotations
@@ -63,7 +71,10 @@ def ask_for_puzzle():
     return from_text(answer, category, hint)
 
 
-def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> None:
+def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> dict:
+    """Play one puzzle and print it per ``args``; returns a stats row for ``--compare`` to average:
+    ``turns``, ``mistakes``, ``seconds_per_turn``, ``won``.
+    """
     from wof import show, term, timing
     from wof.calling import game_summary, play_letters
 
@@ -112,29 +123,92 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
         game = play_letters(puzzle.answer, look, start=board, on_turn=callback, **config.play_kwargs())
     finally:
         spin.stop()
+
+    turns = len(game.turns)
+    total_mistakes = game.misses + len(game.wrong_guesses)
+    elapsed = time.time() - t0
+    avg_seconds = elapsed / turns if turns else 0.0
+    won = game_summary(game)["won"]
+
     if args.quiet:
         r = game_summary(game)
         right = "never" if r["right"] is None else f"after {r['right']} letters"
         print(f"  {label}{puzzle.answer:<32} [{puzzle.clue.category}] "
               f"{r['letters']} letters, {r['misses']} missed, right {right}, "
               f"{'solved by guessing' if r['won'] else 'no winning guess'}, "
-              f"{r['wrong_guesses']} wrong guess(es)  ({time.time() - t0:.0f}s)", flush=True)
+              f"{r['wrong_guesses']} wrong guess(es)  ({elapsed:.0f}s)", flush=True)
     elif args.verbose:
         show.print_game(game)
         if judge is not None and hasattr(judge, "stats"):
             s = judge.stats
             print(f"\nanswer judge: {s.questions} question(s) asked, {s.cache_hits} answered from the "
                   f"cache, {s.requests} request(s), {s.seconds:.1f}s waiting")
-        print(f"\ntotal {time.time() - t0:.0f}s")
+        print(f"\ntotal {elapsed:.0f}s")
         if config.TIMING:
             show.print_timing(since=since, label=puzzle.answer, depth=config.TIMING_DEPTH,
                               min_seconds=config.TIMING_MIN_SECONDS)
     else:
-        turns = len(game.turns)
-        status = "Solved" if game_summary(game)["won"] else "Not solved"
-        avg = (time.time() - t0) / turns if turns else 0.0
-        print(f"{label}{status} in {turns} turn{'s' * (turns != 1)}, with {mistakes} "
-              f"mistake{'s' * (mistakes != 1)}. Took {avg:.1f}s per turn")
+        status = "Solved" if won else "Not solved"
+        print(f"{label}{status} in {turns} turn{'s' * (turns != 1)}, with {total_mistakes} "
+              f"mistake{'s' * (total_mistakes != 1)}. Took {avg_seconds:.1f}s per turn")
+
+    return {"turns": turns, "mistakes": total_mistakes, "seconds_per_turn": avg_seconds, "won": won}
+
+
+# name, (fill on?, judge on?) -- what `--compare` runs each chosen puzzle through, in this order
+COMPARE_RUNS = (
+    ("no fill, no judge", False, False),
+    ("judge only", False, True),
+    ("fill + judge", True, True),
+)
+
+
+def compare_runs(chosen, solver, puzzles, args) -> None:
+    """--compare: play every puzzle in ``chosen`` once per row of ``COMPARE_RUNS``, then print a
+    table averaging turns, mistakes and seconds/turn over each row.
+
+    Loads the judge and the fill vocabulary once (whichever rows need them), then flips
+    ``config.FILL_SLOTS`` between runs -- ``config.turn_solver`` reads it to decide whether to
+    build the fill pass at all. Each puzzle is played quietly, one line per puzzle per row, so the
+    table at the end is the headline and the per-puzzle lines are there if you want to check one.
+    """
+    from wof import term
+
+    judge = config.make_judge()
+    if judge is None:
+        print("note: no answer judge available (see `python config.py`), so the 'judge only' and\n"
+              "      'fill + judge' rows below have no judge either -- they'll match the baseline.\n")
+    with term.spinner("reading the word list for the fill-one-word pass"):
+        vocab = config.fill_vocab(puzzles.examples)
+
+    fill_before = config.FILL_SLOTS
+    rows = []
+    try:
+        for name, fill_on, judge_on in COMPARE_RUNS:
+            n = len(chosen)
+            print(f"\n{name} ({n} puzzle{'s' * (n != 1)}):\n")
+            config.FILL_SLOTS = fill_on
+            quiet_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False})
+            run_judge = judge if judge_on else None
+            run_vocab = vocab if fill_on else None
+            results = []
+            for k, puzzle in enumerate(chosen, 1):
+                label = f"{k:>3}/{n}  " if n > 1 else ""
+                results.append(play_one(puzzle, solver, puzzles, quiet_args, run_judge, run_vocab, label))
+            rows.append((name, results))
+    finally:
+        config.FILL_SLOTS = fill_before
+
+    width = max(len(name) for name, _ in rows)
+    print(f"\n{'configuration':<{width}}  {'turns':>6}  {'mistakes':>9}  {'sec/turn':>9}  solved")
+    for name, results in rows:
+        n = len(results)
+        avg_turns = sum(r["turns"] for r in results) / n
+        avg_mistakes = sum(r["mistakes"] for r in results) / n
+        avg_seconds = sum(r["seconds_per_turn"] for r in results) / n
+        solved = sum(r["won"] for r in results)
+        print(f"{name:<{width}}  {avg_turns:>6.1f}  {avg_mistakes:>9.1f}  {avg_seconds:>9.1f}  {solved}/{n}")
+    print()
 
 
 def main(argv=None) -> None:
@@ -156,12 +230,17 @@ def main(argv=None) -> None:
     ap.add_argument("--seed", type=int, default=0, help="which random puzzle / batch you get")
     ap.add_argument("--no-judge", action="store_true", help="play without the answer judge")
     ap.add_argument("--no-fill", action="store_true", help="skip the fill-one-word pass (faster)")
+    ap.add_argument("--compare", action="store_true",
+                    help="play the puzzle(s) 3 times -- no fill or judge, judge only, fill and judge "
+                         "-- and print a table of turns, mistakes and seconds/turn for each")
     ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
     ap.add_argument("--verbose", action="store_true",
                     help="every answer and letter probability behind each turn, timed")
     ap.add_argument("--no-score-truth", dest="score_truth", action="store_false",
                     help="don't also score the true answer each turn (it never changes a call)")
     args = ap.parse_args(argv)
+    if args.compare and (args.no_judge or args.no_fill):
+        ap.error("--compare already runs every combination of fill and judge; drop --no-judge/--no-fill")
     if args.verbose:
         config.TIMING = True
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
@@ -190,6 +269,9 @@ def main(argv=None) -> None:
         chosen = [puzzles.get(args.puzzle if args.puzzle is not None else "random", seed=args.seed)]
 
     solver = config.load_model(verbose=args.verbose)  # spins while it loads, says what and where
+    if args.compare:
+        compare_runs(chosen, solver, puzzles, args)
+        return
     judge = config.make_judge()
     vocab = None
     if config.FILL_SLOTS:
