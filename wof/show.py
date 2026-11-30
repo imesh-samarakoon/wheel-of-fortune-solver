@@ -364,7 +364,7 @@ def print_turn_minimal(turn, mistakes: int) -> None:
         decision = "board solved"
     else:
         decision = "no letter left to call"
-    print(f"turn {turn.number:>2}  {b.template}  called: {called:<20}  mistakes: {mistakes}  {decision}")
+    print(f"turn {turn.number:>2}  {b.template}  called: {called:<20}  {decision} (mistakes so far: {mistakes})")
 
 
 def print_turn(turn, n_answers: int = 5, n_letters: int = 8, timing: bool = False) -> None:

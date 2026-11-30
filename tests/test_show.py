@@ -63,6 +63,16 @@ def test_a_turn_prints_four_blocks_in_the_order_it_happens(capsys):
     assert "solve signal 0.083" in out
 
 
+def test_a_minimal_turn_is_one_line_with_the_decision_and_mistakes_last(capsys):
+    show.print_turn_minimal(a_turn(), mistakes=2)
+    out = capsys.readouterr().out
+    assert out == ("turn  3  __A__ _A__  called: A E R                 "
+                   "calls L -- found 3x (mistakes so far: 2)\n")
+
+    show.print_turn_minimal(a_turn(guess="SMALL TALK", guess_correct=True), mistakes=0)
+    assert "guesses SMALL TALK -- RIGHT, wins (mistakes so far: 0)" in capsys.readouterr().out
+
+
 def test_every_probability_is_in_the_same_column_with_a_bar(capsys):
     show.print_turn(a_turn())
     out = capsys.readouterr().out

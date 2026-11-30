@@ -72,7 +72,7 @@ def test_a_game_prints_one_minimal_line_per_turn_by_default(one_puzzle, capsys):
     play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
     out = capsys.readouterr().out
     assert "── TURN 1 " not in out and "GAME SUMMARY" not in out  # that's --verbose's job
-    assert "turn  1" in out and "mistakes:" in out and "SMALL TALK" in out
+    assert "turn  1" in out and "mistakes so far:" in out and "SMALL TALK" in out
     assert "\r" not in out  # not a terminal, so no spinner was drawn into the output
 
 
