@@ -8,11 +8,13 @@
     python play.py --answer "A WISH COME TRUE" --category PHRASE
     python play.py --called RSTLNE          start from a board that already shows R S T L N E
     python play.py --batch 10               play ten puzzles and print one row each
-    python play.py --timing                 also time every step and print where the seconds went
+    python play.py --verbose                every answer and letter probability, with timing
 
-Each turn the solver re-runs the model on the current board, prints what it believes, and either
-calls a letter or solves. Settings (model, search width, which letter policy, whether the answer
-judge is on) all live in config.py — `python config.py` prints them and checks your setup.
+By default each turn prints one line: the board, the letters called so far, how many mistakes
+have been made, and what the solver did about it. `--verbose` shows the full picture instead --
+what the solver believes, why, and how long each step took -- and `--quiet` goes the other way,
+one line for the whole game. Settings (model, search width, which letter policy, whether the
+answer judge is on) all live in config.py — `python config.py` prints them and checks your setup.
 """
 
 from __future__ import annotations
@@ -63,48 +65,61 @@ def ask_for_puzzle():
 
 def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> None:
     from wof import show, term, timing
-    from wof.calling import play_letters
+    from wof.calling import game_summary, play_letters
 
     since = len(timing.TIMER.laps)  # this puzzle's turns start here, so its report covers only them
     board = puzzle.board(args.called)
-    if not args.quiet:
+    if args.verbose:
         show.print_puzzle(puzzle, board, reveal_answer=True)
     examples = config.prompt_examples(puzzle, puzzles.examples)
     look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab,
                               truth=puzzle.answer if args.score_truth else None)
     t0 = time.time()
+    mistakes = 0
 
     # A turn is seconds to minutes of the model with nothing on screen, so the wait gets the same
     # loading icon as everything else (wof/term.py). It erases itself before the turn is printed,
     # and says nothing at all when output isn't going to a terminal.
     spin = term.Spinner(f"turn 1: the model is reading {board.template}")
 
-    def on_turn(turn):
-        spin.stop()
-        show.print_turn(turn, timing=config.TIMING)
+    def advance_spinner(turn):
         if turn.guess_correct or turn.board.solved:
             return  # the game ended on this turn, so don't announce a turn that never comes
         next_board = turn.board.reveal(turn.called, puzzle.answer) if turn.called else turn.board
         spin.label = f"turn {turn.number + 1}: the model is reading {next_board.template}"
         spin.start()
 
+    def on_turn(turn):
+        spin.stop()
+        show.print_turn(turn, timing=config.TIMING)
+        advance_spinner(turn)
+
+    def on_turn_minimal(turn):
+        nonlocal mistakes
+        spin.stop()
+        if (turn.called and not turn.hit) or (turn.guess and not turn.guess_correct):
+            mistakes += 1
+        show.print_turn_minimal(turn, mistakes)
+        advance_spinner(turn)
+
     if args.quiet:  # one line per game, so one spinner for the whole game
         spin.label = f"{label}{puzzle.answer} [{puzzle.clue.category}]: playing"
+        callback = None
+    else:
+        callback = on_turn if args.verbose else on_turn_minimal
     spin.start()
     try:
-        game = play_letters(puzzle.answer, look, start=board,
-                            on_turn=None if args.quiet else on_turn, **config.play_kwargs())
+        game = play_letters(puzzle.answer, look, start=board, on_turn=callback, **config.play_kwargs())
     finally:
         spin.stop()
     if args.quiet:
-        from wof.calling import game_summary
         r = game_summary(game)
         right = "never" if r["right"] is None else f"after {r['right']} letters"
         print(f"  {label}{puzzle.answer:<32} [{puzzle.clue.category}] "
               f"{r['letters']} letters, {r['misses']} missed, right {right}, "
               f"{'solved by guessing' if r['won'] else 'no winning guess'}, "
               f"{r['wrong_guesses']} wrong guess(es)  ({time.time() - t0:.0f}s)", flush=True)
-    else:
+    elif args.verbose:
         show.print_game(game)
         if judge is not None and hasattr(judge, "stats"):
             s = judge.stats
@@ -114,6 +129,12 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
         if config.TIMING:
             show.print_timing(since=since, label=puzzle.answer, depth=config.TIMING_DEPTH,
                               min_seconds=config.TIMING_MIN_SECONDS)
+    else:
+        turns = len(game.turns)
+        status = "Solved" if game_summary(game)["won"] else "Not solved"
+        avg = (time.time() - t0) / turns if turns else 0.0
+        print(f"{label}{status} in {turns} turn{'s' * (turns != 1)}, with {mistakes} "
+              f"mistake{'s' * (mistakes != 1)}. Took {avg:.1f}s per turn")
 
 
 def main(argv=None) -> None:
@@ -135,16 +156,14 @@ def main(argv=None) -> None:
     ap.add_argument("--seed", type=int, default=0, help="which random puzzle / batch you get")
     ap.add_argument("--no-judge", action="store_true", help="play without the answer judge")
     ap.add_argument("--no-fill", action="store_true", help="skip the fill-one-word pass (faster)")
-    ap.add_argument("--quiet", action="store_true", help="one line per game instead of every turn")
-    ap.add_argument("--timing", dest="timing", action="store_true", default=None,
-                    help="time every step, show each turn's seconds and print the breakdown at the end")
-    ap.add_argument("--no-timing", dest="timing", action="store_false",
-                    help="don't, whatever config.TIMING says")
+    ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
+    ap.add_argument("--verbose", action="store_true",
+                    help="every answer and letter probability behind each turn, timed")
     ap.add_argument("--no-score-truth", dest="score_truth", action="store_false",
                     help="don't also score the true answer each turn (it never changes a call)")
     args = ap.parse_args(argv)
-    if args.timing is not None:
-        config.TIMING = args.timing
+    if args.verbose:
+        config.TIMING = True
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
 
     puzzles = config.puzzles()
@@ -170,7 +189,7 @@ def main(argv=None) -> None:
     else:
         chosen = [puzzles.get(args.puzzle if args.puzzle is not None else "random", seed=args.seed)]
 
-    solver = config.load_model()   # spins while it loads, then says what it loaded and where
+    solver = config.load_model(verbose=args.verbose)  # spins while it loads, says what and where
     judge = config.make_judge()
     vocab = None
     if config.FILL_SLOTS:
@@ -181,7 +200,8 @@ def main(argv=None) -> None:
     if args.batch:
         print(f"\nplaying {len(chosen)} puzzles with {config.POLICY}, "
               f"{'judge on' if judge else 'no judge'}:\n")
-        args.quiet = True
+        if not args.verbose:  # one line per game, unless --verbose asked for the full picture
+            args.quiet = True
     for k, puzzle in enumerate(chosen, 1):
         label = f"{k:>3}/{len(chosen)}  " if len(chosen) > 1 else ""
         play_one(puzzle, solver, puzzles, args, judge, vocab, label)

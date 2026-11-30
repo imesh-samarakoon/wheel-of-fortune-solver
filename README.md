@@ -107,7 +107,13 @@ python play.py 42                     # puzzle 42
 python play.py "DOUBLE DUTCH"         # by part of its answer
 python play.py --list                 # all 101, as boards, no spoilers
 python play.py --batch 10 --quiet     # ten puzzles, one line each
+python play.py --verbose              # every answer and letter probability behind each turn
 ```
+
+By default each turn prints one line — the board, the letters called so far, how many mistakes
+have been made, and what the solver did about it. `--verbose` shows the full picture instead:
+what the solver believes, why, and how long each step took; `--quiet` goes the other way, one
+line for the whole game.
 
 Adding your own — any answer and category you like:
 
@@ -130,7 +136,7 @@ three times faster, and wrong in more interesting ways.
 
 On the show a contestant calls a letter in about **3-5 seconds**, so every step of every turn can be
 timed (`wof/timing.py`). It is off by default, since it is for working on speed rather than for
-watching a puzzle being solved; with `config.TIMING = True` (or `play.py --timing`) each turn also
+watching a puzzle being solved; with `config.TIMING = True` (or `play.py --verbose`) each turn also
 says how long it took, and the game ends with the breakdown — a line per turn, then every step of
 every turn added up, with the model's own forward passes separated from the Python around them.
 
@@ -161,8 +167,8 @@ every turn added up, with the model's own forward passes separated from the Pyth
 the model is never hidden inside it. [`docs/how-it-works.md`](docs/how-it-works.md#9-where-the-seconds-go)
 reads the numbers above, and what the first two optimizations off them did: keeping the prompt's KV
 cache and batching the answers carried between turns took a 7-turn game from 221 s to 156 s without
-changing a single probability (`config.PROMPT_CACHE`). `config.TIMING = False` (or
-`play.py --no-timing`) is the default, `TIMING_DEPTH` and `TIMING_MIN_SECONDS` shorten the report,
+changing a single probability (`config.PROMPT_CACHE`). `config.TIMING = False` (plain `play.py`,
+without `--verbose`) is the default, `TIMING_DEPTH` and `TIMING_MIN_SECONDS` shorten the report,
 and `game.turns[i].info["timing"]` is one turn's own tree if you want the numbers rather than the
 printout.
 
