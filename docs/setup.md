@@ -6,7 +6,10 @@ Three things, in order of how much they matter:
 2. **Hugging Face** (the language model) — required, but there is nothing to sign up for.
 3. **TypeSafe** (the optional answer judge) — needs an API key. Skip it and everything works.
 
-At any point, `python config.py` prints what it can see and what is missing.
+At any point, `python config.py` checks all three, prints what it can see and what is missing, and
+**offers to fix what it can right there in the terminal** — install the packages, download the
+model, take a TypeSafe API key. Nothing below has to be done by hand if you'd rather answer a
+question at the prompt.
 
 ---
 
@@ -25,8 +28,8 @@ pip install -r requirements.txt
 That pulls in PyTorch, which is the bulk of the download. Then:
 
 ```bash
-python -m pytest -q     # 88 tests, no model needed, a fraction of a second
-python config.py        # what's set and what's missing
+python -m pytest -q     # 165 tests, no model needed, a fraction of a second
+python config.py        # what's set, what's missing, and an offer to fill the gaps
 ```
 
 **Which torch you get.** On Linux, PyPI's `torch` is the **CUDA** build, and it pulls several GB of
@@ -159,6 +162,18 @@ in whatever junk it did find, guesses it, and gets it wrong.
 
 ### Turning it on
 
+The short way — make an account at <https://typesafe.ai>, create an API key in its console, then:
+
+```bash
+python config.py        # "answer judge off: no TYPESAFE_API_KEY" -> "Enter a TypeSafe API key now?"
+```
+
+Say yes and paste it. It is written to `.env` in the repo root (git-ignored, `0600`, nothing else in
+it), which `config.py` reads on every later run, so `play.py` and `explore.py` have it too. It then
+offers one real question to the API to check the key works. Nothing to export, nothing to edit.
+
+The same thing by hand, if you'd rather:
+
 1. Make an account at <https://typesafe.ai> and create an API key in its console.
 2. Put the key in the `TYPESAFE_API_KEY` environment variable:
 
@@ -175,8 +190,10 @@ in whatever junk it did find, guesses it, and gets it wrong.
    python config.py                      # "answer judge  on"
    ```
 
-**Never put the key in `config.py`** or any other file in the repo. It is read from the environment
-when the first request is made, and nothing here writes it anywhere.
+**Never put the key in `config.py`**, or in any other tracked file. `.env` is the one place in the
+repo it belongs: `.gitignore` covers it, `python config.py` creates it readable only by you, and
+`wof/judge.py` itself only ever reads the key from the environment. An `export` in your shell
+overrides `.env`, so you can keep using one if you already do.
 
 ### What it costs, and the cache
 
@@ -197,7 +214,8 @@ the one way to make the judge actively harmful (see how-it-works §5).
 ### If the judge errors
 
 - `no TypeSafe API key: set the TYPESAFE_API_KEY environment variable` — the variable isn't visible
-  to this shell. Re-run `export`, or restart the terminal after `setx` on Windows.
+  to this shell. Run `python config.py` and let it save one to `.env`, re-run `export`, or restart
+  the terminal after `setx` on Windows.
 - `HTTP 401` — the key is wrong or revoked.
 - `HTTP 429` — rate limited. It retries with backoff on its own; if it keeps happening, lower
   `JUDGE_WEIGHT` traffic by playing fewer puzzles at once, or play without the judge.

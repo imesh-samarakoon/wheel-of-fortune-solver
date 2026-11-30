@@ -238,9 +238,9 @@ def test_min_top_holds_back_a_guess_the_judge_doubts():
     first = held.turns[0]
     assert first.signal <= 0.01 and first.p_top < 0.9
     assert first.held_back and first.guess is None and first.called
-    assert held.won_by_guess is not None and held.won_by_guess.number == 1
+    assert held.won_by_guess is not None and held.won_by_guess.number == 2
     free = play_letters("CAT", look, solve_at=0.01)
-    assert free.won_by_guess.number == 0 and not free.turns[0].held_back
+    assert free.won_by_guess.number == 1 and not free.turns[0].held_back
 
 
 def test_min_top_doesnt_delay_an_answer_the_judge_agrees_with():
@@ -249,7 +249,7 @@ def test_min_top_doesnt_delay_an_answer_the_judge_agrees_with():
         return J.apply_judge(post, {"CAT": 0.9}, prior_unknown=0.05, real_rate=0.9)[0]
 
     game = play_letters("CAT", look, solve_at=0.01, min_top=0.9)
-    assert game.won_by_guess.number == 0
+    assert game.won_by_guess.number == 1
 
 
 # --- calibration ---------------------------------------------------------------------------------

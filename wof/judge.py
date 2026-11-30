@@ -8,8 +8,9 @@ and uses the answer to reweight the posterior.
 
 The default judge is **Jev** (TypeSafe AI's "System One" decision model): it answers typed
 questions with a probability instead of generating text, and one request can carry one
-question per candidate. ``JevJudge`` calls its HTTP API directly (no SDK); the key is read
-from the ``TYPESAFE_API_KEY`` environment variable and never written anywhere.
+question per candidate. ``JevJudge`` calls its HTTP API directly (no SDK); the key is only ever read
+here, from the ``TYPESAFE_API_KEY`` environment variable (``python config.py`` can put one in a
+git-ignored ``.env`` for you, which ``config.py`` loads into the environment on every run).
 Answers are cached on disk (``cache/judge_cache.json``, git-ignored), keyed by model,
 question version, clue and answer, so a game's carried-over candidates and re-runs of the same
 puzzle cost nothing. ``FixedJudge`` stands in for it in tests and offline experiments.
@@ -39,7 +40,7 @@ the judge: the judge then changes which letter is called only by reweighting the
 never through the stand-in. The first version used English letter frequencies over the hidden
 slots (``english_letters``, still available); those ignore the board (a slot in "THIN_" is
 treated like any other), pushed common letters up, and flipped a real game's call from H to A
-on turn 2 ("Keeping The Main Thing The Main Thing"), sending it down a slower path.
+on turn 3 ("Keeping The Main Thing The Main Thing"), sending it down a slower path.
 
 **Calibrating ``real_rate``** (``calibrate_real_rate``): ask the judge about a sample of real
 answers from past puzzles and use the average of q ** weight. The first guess, 0.9, was too

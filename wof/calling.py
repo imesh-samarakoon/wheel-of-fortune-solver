@@ -62,7 +62,7 @@ PosteriorFn = Callable[[Board], "AnswerPosterior | tuple[AnswerPosterior, dict]"
 class Turn:
     """What the solver believed at one point in the game, and the letter it called next."""
 
-    number: int                       # 0 = the starting board, before this game called anything
+    number: int                       # 1 = the first turn, on the board the game started from
     board: Board                      # the board the solver looked at
     n_candidates: int
     top: list[tuple[str, float]]      # the most likely answers, best first
@@ -109,7 +109,7 @@ class Turn:
 @dataclass
 class Milestone:
     level: float          # e.g. 0.9
-    turn: int | None      # first turn the top answer reached this probability (None = never)
+    turn: int | None      # number of the first turn the top answer reached this (None = never)
     letters_called: int   # letters this game had called before that turn
     hidden_left: int      # hidden letters still on the board then
     answer: str | None    # the answer it was that sure of
@@ -136,6 +136,17 @@ class Game:
         """The turn it solved the puzzle by guessing, if it did."""
         return next((t for t in self.turns if t.guess_correct), None)
 
+    def turn(self, number: int) -> Turn:
+        """The turn with this number. Turns count from 1, so ``game.turn(1)`` is the first one.
+
+        Use this rather than ``game.turns[n]`` wherever ``n`` came from a turn number
+        (``right_from``, ``first_found``, ``Milestone.turn``, ``Turn.number``): the list is indexed
+        from 0 and the numbers are not.
+        """
+        if not 1 <= number <= len(self.turns):
+            raise IndexError(f"this game has turns 1-{len(self.turns)}, not {number}")
+        return self.turns[number - 1]
+
     @property
     def calls(self) -> list[Turn]:
         """The turns that ended in a call, in order."""
@@ -154,7 +165,11 @@ class Game:
         return sum(not t.hit for t in self.calls)
 
     def right_from(self) -> int | None:
-        """The first turn from which the top answer was the truth on every later turn too."""
+        """The number of the first turn from which the top answer was the truth ever after.
+
+        A turn NUMBER (1 = the first turn), not an index into ``turns``: ``game.turn(n)`` for the
+        turn itself.
+        """
         first = None
         for t in self.turns:
             if t.top_correct:
@@ -164,7 +179,7 @@ class Game:
         return first
 
     def first_found(self) -> int | None:
-        """The first turn the truth was among the candidates at all."""
+        """The number of the first turn the truth was among the candidates at all (1 = the first)."""
         return next((t.number for t in self.turns if t.truth_rank is not None), None)
 
     def milestones(self, levels: tuple[float, ...] = CONFIDENCE_LEVELS) -> list[Milestone]:
@@ -271,7 +286,10 @@ def solve_signal_value(turn: Turn, signal: str = "expected_brier") -> float:
 
 
 def make_turn(number: int, post: AnswerPosterior, truth: str, info: dict | None = None, top_k: int = 10) -> Turn:
-    """Everything worth recording about one posterior, measured against the true answer."""
+    """Everything worth recording about one posterior, measured against the true answer.
+
+    ``number``: which turn of the game this is, counting from 1.
+    """
     ranked = post.top(len(post))
     answers = [a for a, _ in ranked]
     presence = post.presence() if not post.empty else {c: 0.0 for c in post.board.uncalled}
@@ -335,7 +353,7 @@ def play_letters(
     n_called = 0
     while True:
         # One timing lap per turn (``wof.timing``), so the report can say where a turn's seconds went
-        with timing.lap(f"turn {len(turns)}", board.template) as measured:
+        with timing.lap(f"turn {len(turns) + 1}", board.template) as measured:
             if reuse is not None:
                 post, info, reuse = reuse, {"reused": "same board as the last turn, minus the wrong guess"}, None
             else:
@@ -343,7 +361,7 @@ def play_letters(
                 with timing.span("drop ruled-out answers"):
                     post = without(post, ruled_out)
             with timing.span("record the turn"):
-                turn = make_turn(len(turns), post, answer, info, top_k)
+                turn = make_turn(len(turns) + 1, post, answer, info, top_k)  # turns count from 1
                 turn.signal = solve_signal_value(turn, solve_signal)
                 turn.letters_before = n_called
                 turn.held_back = (solve_at is not None and bool(turn.top) and turn.signal <= solve_at
@@ -641,9 +659,9 @@ def game_summary(game: Game, sure: float = 0.9) -> dict:
         "misses": game.misses,
         "won": game.won_by_guess is not None,
         "wrong_guesses": len(game.wrong_guesses),
-        "found": game.turns[found].letters_before if found is not None else None,
-        "right": game.turns[right].letters_before if right is not None else None,
-        "hidden_at_right": game.turns[right].n_hidden if right is not None else None,
+        "found": game.turn(found).letters_before if found is not None else None,
+        "right": game.turn(right).letters_before if right is not None else None,
+        "hidden_at_right": game.turn(right).n_hidden if right is not None else None,
         "sure_wrong": len(game.wrong_and_sure(sure)),
         "seconds": sum(t.info.get("seconds", 0.0) for t in game.turns),
     }

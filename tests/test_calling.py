@@ -5,7 +5,7 @@ import math
 import pytest
 
 from wof.board import Board
-from wof.calling import Game, choose_letter, play_letters
+from wof.calling import Game, choose_letter, game_summary, play_letters
 from wof.policy import most_info
 from wof.posterior import AnswerPosterior, Candidate
 
@@ -53,17 +53,17 @@ def test_turns_track_the_top_answer_and_the_truth():
     assert after_c_miss.board.absent == {"C"}
     assert after_c_miss.top_answer == "BAT" and after_c_miss.p_top == pytest.approx(0.6)
     assert after_c_miss.p_truth == pytest.approx(0.3)
-    assert game.first_found() == 0
-    assert game.right_from() == 4  # once B missed too, HAT is the top answer for good
+    assert game.first_found() == 1   # turns are numbered from 1, so this is the very first one
+    assert game.right_from() == 5  # once B missed too, HAT is the top answer for good
 
 
 def test_milestones_report_when_and_whether_it_was_right():
     game = play_letters("HAT", fake_solver())
     m50, m90, m99 = game.milestones()
-    assert (m50.turn, m50.answer, m50.correct) == (0, "CAT", False)
+    assert (m50.turn, m50.answer, m50.correct) == (1, "CAT", False)
     # 75% on HAT before the H is called; 90% only once the board is full
-    assert game.turns[4].p_top == pytest.approx(0.75)
-    assert (m90.turn, m90.answer, m90.correct, m90.hidden_left) == (5, "HAT", True, 0)
+    assert game.turn(5).p_top == pytest.approx(0.75)
+    assert (m90.turn, m90.answer, m90.correct, m90.hidden_left) == (6, "HAT", True, 0)
     assert game.wrong_and_sure(0.9) == []
 
 
@@ -74,7 +74,7 @@ def test_stop_at_ends_the_game_once_confident():
 
 def test_truth_outside_the_candidates():
     game = play_letters("MAT", fake_solver())
-    assert game.first_found() is None or game.turns[game.first_found()].board.solved
+    assert game.first_found() is None or game.turn(game.first_found()).board.solved
     assert game.turns[0].truth_rank is None and game.turns[0].p_truth == 0
     assert game.turns[-1].top_answer == "MAT"  # the full board, no model needed
     assert game.stopped == "solved"
@@ -100,7 +100,7 @@ def test_info_and_start_board():
     start = Board.from_answer("HAT", {"T", "Z"})
     game = play_letters("HAT", fake_solver(info={"seconds": 0.1}), start=start)
     assert game.turns[0].board == start and game.turns[0].info == {"seconds": 0.1}
-    assert "T" not in game.letters_called and game.turns[0].number == 0
+    assert "T" not in game.letters_called and game.turns[0].number == 1
     with pytest.raises(ValueError):
         play_letters("HAT", fake_solver(), start=Board.from_answer("CAT", {"C"}))
 
@@ -137,14 +137,14 @@ def test_a_turn_either_solves_or_calls_a_letter():
 def test_after_a_wrong_guess_it_goes_back_to_calling_letters():
     look = fake_solver({"CAT": 0.9, "HAT": 0.05, "BAT": 0.05})
     game = play_letters("HAT", look, solve_at=0.008)
-    # Turn 0: CAT 90%, expected Brier (.09 + .0475 + .0475) / 26 = 0.0071: solve with CAT, wrong
+    # Turn 1: CAT 90%, expected Brier (.09 + .0475 + .0475) / 26 = 0.0071: solve with CAT, wrong
     assert (game.turns[0].guess, game.turns[0].called) == ("CAT", None)
-    # Turn 1: HAT vs BAT 50/50, expected Brier 0.5 / 26 = 0.019 > 0.008: call a letter instead
+    # Turn 2: HAT vs BAT 50/50, expected Brier 0.5 / 26 = 0.019 > 0.008: call a letter instead
     t1 = game.turns[1]
     assert t1.guess is None and t1.called == "T" and t1.letters_before == 0
     assert game.letters_called == "TAH" and game.stopped == "solved"  # then fills the board
     assert [t.letters_before for t in game.turns] == [0, 0, 1, 2, 3]
-    assert look.calls == ["___", "__T", "_AT"]  # turn 1 reused turn 0's search
+    assert look.calls == ["___", "__T", "_AT"]  # turn 2 reused turn 1's search
 
 
 def test_no_guess_above_the_threshold_and_never_on_a_full_board():
@@ -162,12 +162,10 @@ def test_brier_signal_peeks_at_the_truth():
 
 
 def test_game_summary_reports_guesses():
-    from wof.calling import game_summary
-
     row = game_summary(play_letters("HAT", fake_solver(), solve_at=0.05))
     assert (row["won"], row["wrong_guesses"], row["letters"], row["found"], row["right"]) == (True, 2, 0, 0, 0)
     row = game_summary(play_letters("HAT", fake_solver({"CAT": 0.9, "HAT": 0.05, "BAT": 0.05}), solve_at=0.008))
-    # HAT is on top from turn 1 on, before any letter: "right" counts letters, not turns
+    # HAT is on top from turn 2 on, before any letter: "right" counts letters, not turns
     assert (row["won"], row["wrong_guesses"], row["letters"], row["right"]) == (False, 1, 3, 0)
 
 
@@ -219,7 +217,7 @@ def test_decisive_game_solves_in_fewer_turns():
 
 
 def test_switching_waits_until_a_quarter_of_the_board_shows():
-    """THE SPEED OF LIGHT, turn 0: the top 4 held ~70% of an empty board's probability, so it switched to
+    """THE SPEED OF LIGHT, turn 1: the top 4 held ~70% of an empty board's probability, so it switched to
     decisive and called A (which split BOARD from THING) and missed; E would have hit 3x."""
     from wof.policy import revealed_share, switch_when_close
     from wof.posterior import Unknown
@@ -234,3 +232,25 @@ def test_switching_waits_until_a_quarter_of_the_board_shows():
     # a quarter showing: the late board of the Strawberry game switches as before
     late = _late_post()
     assert revealed_share(late.board) >= 0.25 and choose_letter(late, switch_when_close(min_revealed=0.25)) == "M"
+
+
+def test_turns_are_numbered_from_one():
+    """Turn 1 is the first turn, so a printed or reported number reads like a person counts."""
+    game = play_letters("HAT", fake_solver())
+    assert [t.number for t in game.turns] == list(range(1, len(game.turns) + 1))
+    assert game.turn(1) is game.turns[0] and game.turn(len(game.turns)) is game.turns[-1]
+    for t in game.turns:  # a number maps back to its own turn, which is what makes it safe to print
+        assert game.turn(t.number) is t
+    with pytest.raises(IndexError, match="turns 1-"):
+        game.turn(0)
+    with pytest.raises(IndexError):
+        game.turn(len(game.turns) + 1)
+
+
+def test_the_summary_counts_letters_from_the_right_turn():
+    """game_summary reads turns by number, so an off-by-one would quietly report another turn."""
+    game = play_letters("HAT", fake_solver())
+    row = game_summary(game)
+    assert row["found"] == game.turn(game.first_found()).letters_before
+    assert row["right"] == game.turn(game.right_from()).letters_before
+    assert row["hidden_at_right"] == game.turn(game.right_from()).n_hidden

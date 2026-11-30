@@ -30,7 +30,7 @@
 
 # %% Setup — imports and the puzzle set (nothing to tune)
 import config
-from wof import show, timing
+from wof import show, term, timing
 
 config.start_timing()   # a stopwatch on every step (config.TIMING); see the last cell
 puzzles = config.puzzles()
@@ -85,9 +85,10 @@ show.print_next_tokens(solver.next_tokens(prompt, board, prefix=PREFIX, top=TOP_
 TRACE_EVERY = 2   # print every Nth step
 TRACE_TOP = 4     # partial answers shown per step
 
-beam = solver.beam_search(prompt, board, beams=config.BEAMS, keep=config.KEEP,
-                          max_per_first_word=config.MAX_PER_FIRST_WORD, expand=config.EXPAND,
-                          case=config.CASE)
+with term.spinner(f"searching {board.template} with {config.BEAMS} beams"):
+    beam = solver.beam_search(prompt, board, beams=config.BEAMS, keep=config.KEEP,
+                              max_per_first_word=config.MAX_PER_FIRST_WORD, expand=config.EXPAND,
+                              case=config.CASE)
 show.print_beam_trace(beam, every=TRACE_EVERY, top=TRACE_TOP)
 
 # %% STEP 4: THE CANDIDATE ANSWERS — and the normalization
@@ -130,12 +131,14 @@ if SHOW_ANSWER:
 # usually cuts the count sharply. To watch it pay off, go back up to PICK A PUZZLE and set
 # WHICH = "A WISH COME TRUE" with CALLED = "AELOR", then run down to here again.
 # (config.FILL_SLOTS turns this on during a game; here it runs regardless so you can see it.)
-vocab = config.fill_vocab(puzzles.examples)
+with term.spinner("reading the word list"):
+    vocab = config.fill_vocab(puzzles.examples)
 print(f"word list: {len(vocab):,} words — data/words.txt plus every word in the "
       f"{len(puzzles.examples)} example answers, which rank above it")
-fill = solver.fill_slots(prompt, board, beam, vocab, case=config.CASE, keep=8,
-                         min_confidence=config.FILL_MIN_CONFIDENCE, max_words=config.FILL_MAX_WORDS,
-                         contexts=config.FILL_CONTEXTS)
+with term.spinner("trying words in the open board word"):
+    fill = solver.fill_slots(prompt, board, beam, vocab, case=config.CASE, keep=8,
+                             min_confidence=config.FILL_MIN_CONFIDENCE,
+                             max_words=config.FILL_MAX_WORDS, contexts=config.FILL_CONTEXTS)
 show.print_filled(fill, beam, truth)
 
 # %% STEP 8 (slower): HOW MUCH DID THE SEARCH MISS?
@@ -154,7 +157,8 @@ show.print_filled(fill, beam, truth)
 N_SAMPLES = 150   # each draw costs about one beam, so this is ~10 searches' worth
 from wof.adjust import hybrid_posterior
 
-sample = solver.sample(prompt, board, n=N_SAMPLES, case=config.CASE)
+with term.spinner(f"drawing {N_SAMPLES} answers at random from the board-fitting tokens"):
+    sample = solver.sample(prompt, board, n=N_SAMPLES, case=config.CASE)
 show.print_coverage(beam, sample)
 hybrid, info = hybrid_posterior(beam, sample)
 show.print_hybrid(hybrid, info, n=10)
@@ -171,8 +175,24 @@ from wof.calling import play_letters
 judge = config.make_judge()
 look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab, truth=truth)
 first_lap = len(timing.TIMER.laps)   # the game's turns start here (the cells above are timed too)
-game = play_letters(puzzle.answer, look, start=board, **config.play_kwargs(),
-                    on_turn=lambda turn: show.print_turn(turn, timing=config.TIMING))
+spin = term.Spinner(f"turn 1: the model is reading {board.template}")
+
+
+def on_turn(turn):   # the loading icon over each turn's silence, erased before the turn is printed
+    spin.stop()
+    show.print_turn(turn, timing=config.TIMING)
+    if turn.guess_correct or turn.board.solved:
+        return  # the game ended on this turn, so don't announce a turn that never comes
+    next_board = turn.board.reveal(turn.called, puzzle.answer) if turn.called else turn.board
+    spin.label = f"turn {turn.number + 1}: the model is reading {next_board.template}"
+    spin.start()
+
+
+spin.start()
+try:
+    game = play_letters(puzzle.answer, look, start=board, **config.play_kwargs(), on_turn=on_turn)
+finally:
+    spin.stop()
 
 # %% ... the whole game in one table
 show.print_game(game)
@@ -181,9 +201,9 @@ show.print_game(game)
 show.print_letter_history(game)
 
 # %% ... one turn in full (by default the turn the answer first came out on top)
-TURN = game.right_from() or 0
+TURN = game.right_from() or 1   # a turn number: 1 is the first turn of the game
 
-show.print_turn(game.turns[TURN], n_answers=10, n_letters=26, timing=config.TIMING)
+show.print_turn(game.turn(TURN), n_answers=10, n_letters=26, timing=config.TIMING)
 
 # %% STEP 10: WHERE THE SECONDS WENT  (needs config.TIMING = True, which is off by default)
 # A contestant on the show calls a letter in about 3-5 seconds. With timing on, every step above is

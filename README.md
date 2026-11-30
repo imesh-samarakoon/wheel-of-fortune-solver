@@ -6,7 +6,7 @@ It does this by calculating **probabilities for every letter**, deciding which o
 
 EXAMPLE:
 ```
-── TURN 3 ──────────────────────────────────────────────────────────────────────
+── TURN 4 ──────────────────────────────────────────────────────────────────────
 Board:   __A__ _A__   7 letters hidden
 Called:  A E R        not in puzzle: E R
 
@@ -32,7 +32,7 @@ Decision: calls L
    Reality:  appears 3x
 ```
 
-One turn later it solved it: `SMALL TALK`, taking a total of four turns.
+One turn later it solved it: `SMALL TALK` — five turns, four letters called.
 
 ## How it works
 
@@ -72,8 +72,8 @@ git clone https://github.com/imesh-samarakoon/wheel-of-fortune-solver
 cd wheel-of-fortune-solver
 python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt                        # pulls in PyTorch
-python config.py                                       # prints every setting and what's missing
-python -m pytest -q                                    # 121 tests, no model or network needed
+python config.py                                       # checks the setup, offers to fix what's missing
+python -m pytest -q                                    # 165 tests, no model or network needed
 ```
 
 The first solver run downloads the model itself (~3 GB for the 1.5B default) into
@@ -91,8 +91,10 @@ macOS needs nothing special — its wheel is CPU-only already, and PyTorch uses 
 through `mps` automatically. On an NVIDIA card the default build is the one you want, or pick a
 CUDA version from the [selector](https://pytorch.org/get-started/locally/).
 
-**The answer judge** is optional — it needs a [TypeSafe](https://typesafe.ai) API key in
-`TYPESAFE_API_KEY`. Without it everything still works; `play.py` prints one note and plays on.
+**The answer judge** is optional — it needs a [TypeSafe](https://typesafe.ai) API key. Run
+`python config.py` and it will offer to take one at the prompt, saving it to a git-ignored `.env`
+that every later run reads (an `export TYPESAFE_API_KEY=...` works too). Without a key everything
+still works; `play.py` prints one note and plays on.
 
 [`docs/setup.md`](docs/setup.md) covers model choices, gated models, measured timings, and download
 or judge errors.
@@ -138,8 +140,8 @@ every turn added up, with the model's own forward passes separated from the Pyth
   the model itself ran 46.1s of that (95%), in 46 forward passes of 1,623 rows (1002ms a pass); the other 2.27s is everything around them.
 
   per turn   (its steps, biggest first, while they are worth 2% of the turn)
-  turn 0   _____ ___ ___     13.5s   beam search 9.61s · the prompt through the model 3.03s · the rest of the prompt through the model 0.68s
-  turn 1   __E__ __E __E     34.8s   fill a word 26.2s · beam search 8.07s
+  turn 1   _____ ___ ___     13.5s   beam search 9.61s · the prompt through the model 3.03s · the rest of the prompt through the model 0.68s
+  turn 2   __E__ __E __E     34.8s   fill a word 26.2s · beam search 8.07s
 
   every step, all 2 turns added up
   step                                         calls     total      self  share      each   counted
@@ -177,10 +179,17 @@ when to guess, whether the judge is on. Each says what it does and what the inte
 are; both scripts read it. Good first changes: `MODEL`, `POLICY`, `SOLVE_AT`, and `CASE` (set it to
 `None` to watch the model start copying the board in capitals).
 
+`python config.py` is also the setup check: each thing it works out spins while it runs and
+resolves into one line, the settings print in functional groups (the word search's together, the
+fill pass's together, the judge's together), and anything missing becomes a question rather than an
+errand — paste an API key, download the model, install the packages, or turn a setting off in the
+file. The loading icon and those questions are [`wof/term.py`](wof/term.py), which everything else
+that makes you wait uses too, so `play.py` says which board the model is chewing on while it works.
+
 ```
 play.py              play a bundled or your own puzzle
 explore.py           the walkthrough: one puzzle, every step printed
-config.py            every setting, plus a setup check
+config.py            every setting, plus a setup check that offers to fill in the gaps
 wof/
   board.py           what's showing, what's been called, what still fits
   search.py          the model, searched token by token under the board's constraint (the core)
@@ -193,9 +202,10 @@ wof/
   puzzles.py         the puzzle file and the prompt examples
   timing.py          a stopwatch on every step: where a turn's seconds go
   show.py            every printout
+  term.py            the loading icon over every wait, and the questions config.py asks
 data/puzzles.json    101 puzzles to play + 208 kept aside as prompt examples
 data/words.txt       43,653 common English words, for filling a single open board word
-tests/               121 tests, no model needed
+tests/               165 tests, no model needed
 ```
 
 ## Caveats

@@ -4,15 +4,31 @@
 
     python config.py
 
-to print the current settings and check your setup (is torch installed? is the model downloaded?
-is the answer judge's key set?). Each section below says what the setting does and what the
-interesting alternatives are; the defaults are the ones that worked best in practice.
+to check your setup and print the current settings. Each check spins while it runs (``wof/term.py``,
+the same loading icon the rest of the repo uses) and resolves into one line: is torch installed, is
+the model downloaded, is the answer judge's key set, do the puzzles load.
+
+Anything missing, it then offers to fix **in the terminal**, so you don't have to come back here
+with an editor: enter a TypeSafe API key (saved to a git-ignored ``.env``, which this file reads on
+every run), download the model, install the packages, or turn a setting off in this file.
+
+Each section below says what the setting does and what the interesting alternatives are; the
+defaults are the ones that worked best in practice.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
+
+HERE = Path(__file__).resolve().parent
+CONFIG_FILE = Path(__file__).resolve()      # this file, which the CLI can edit for you
+ENV_FILE = HERE / ".env"                    # secrets, git-ignored, read on import (``load_env_file``)
+REQUIREMENTS = HERE / "requirements.txt"
 
 # =====================================================================================
 # 1. THE MODEL
@@ -52,7 +68,7 @@ PUZZLES_FILE = None
 # example answers themselves. None = the example answers only, which is a few hundred words and
 # thin. The bundled data/words.txt is 43,653 common English words; point this at your own file (one
 # word per line, "#" comments ignored) to use that instead.
-FILL_WORDS_FILE = Path(__file__).resolve().parent / "data" / "words.txt"
+FILL_WORDS_FILE = HERE / "data" / "words.txt"
 
 # How many solved puzzles go in the prompt as worked examples, before the one being solved. They
 # come from the example pool, which never contains a playable answer, so an example can't give the
@@ -248,16 +264,20 @@ def puzzles():
 
 
 def load_model(quiet: bool = False):
-    """The language model, loaded once. Downloads it on the first run (see docs/setup.md)."""
+    """The language model, loaded once. Downloads it on the first run (see docs/setup.md).
+
+    Spins while it loads (``wof.term``) and leaves one line behind saying what was loaded and where
+    it runs. ``quiet=True`` for a caller that prints its own progress.
+    """
+    from wof import term
     from wof.search import LLMSolver
 
-    if not quiet:
-        print(f"loading {MODEL} ...", flush=True)
-    solver = LLMSolver(MODEL, device=DEVICE)
-    solver.prompt_cache = PROMPT_CACHE
-    if not quiet:
-        print(f"{solver.model_name} on {solver.device}: {len(solver.token_text):,} of its tokens can appear "
-              f"inside an answer, {len(solver.end_ids)} can end one")
+    with term.step(f"loading {MODEL}", quiet=quiet) as s:
+        solver = LLMSolver(MODEL, device=DEVICE)
+        solver.prompt_cache = PROMPT_CACHE
+        s.label = f"{solver.model_name} on {solver.device}"
+        s.ok(f"{len(solver.token_text):,} of its tokens can appear inside an answer, "
+             f"{len(solver.end_ids)} can end one")
     return solver
 
 
@@ -270,8 +290,8 @@ def make_judge(quiet: bool = False):
     if not os.environ.get(judge_mod.API_KEY_ENV):
         if not quiet:
             print(f"note: USE_JUDGE is on but {judge_mod.API_KEY_ENV} isn't set, so there is no answer judge.\n"
-                  f"      Everything still works. See docs/setup.md to set it up, or put USE_JUDGE = False\n"
-                  f"      in config.py to stop asking.")
+                  f"      Everything still works. Run `python config.py` to type a key in (it saves it\n"
+                  f"      to .env for you), or put USE_JUDGE = False in config.py to stop asking.")
         return None
     return judge_mod.JevJudge(JUDGE_MODEL)
 
@@ -337,60 +357,393 @@ def play_kwargs():
 
 
 # =====================================================================================
-# python config.py — print the settings and check the setup
+# WHAT'S MISSING — the questions `python config.py` asks, so you needn't edit a file
 # =====================================================================================
+# A setup check that only ever says "MISSING" sends you off to find a file and an editor. These
+# turn each gap into one question at the prompt instead: a key to paste, a model to download,
+# packages to install, a setting to switch off. The questions themselves (and the spinner the
+# checks run under) are `wof/term.py`, so they look the same here as anywhere else in the repo.
 
-def status() -> None:
+def load_env_file(path: Path | None = None) -> list[str]:
+    """``NAME=value`` lines from ``.env`` into the environment; returns the names it set.
+
+    Read once, on import, so a key typed in at ``python config.py`` is simply there for every later
+    run of ``play.py`` and ``explore.py``. Anything already in the environment wins — an ``export``
+    in your shell is the stronger statement and ``.env`` is only the fallback.
+    """
+    path = ENV_FILE if path is None else path
+    if not path.exists():
+        return []
+    names = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name, value = name.strip(), value.strip().strip('"').strip("'")
+        if name and name not in os.environ:
+            os.environ[name] = value
+            names.append(name)
+    return names
+
+
+def save_env_value(name: str, value: str, path: Path | None = None) -> Path:
+    """Write ``NAME=value`` to ``.env``, replacing any line already there for that name.
+
+    The file is created ``0600`` — yours to read, nobody else's — and ``.gitignore`` covers it. A
+    secret never goes in ``config.py``: that file is tracked, ``.env`` is not. The value is also set
+    in this process, so the run that typed it in can use it immediately.
+    """
+    path = ENV_FILE if path is None else path
+    header = ["# Secrets for the Wheel of Fortune solver, read by config.py on every run.",
+              "# Git-ignored on purpose: don't commit it, and don't put these in config.py."]
+    lines = path.read_text().splitlines() if path.exists() else header
+    for i, line in enumerate(lines):
+        if line.split("=", 1)[0].strip() == name:
+            lines[i] = f"{name}={value}"
+            break
+    else:
+        lines.append(f"{name}={value}")
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)  # in case the file already existed, with wider permissions
+    os.environ[name] = value
+    return path
+
+
+def set_setting(name: str, value, path: Path | None = None) -> bool:
+    """Rewrite the ``NAME = ...`` line in this file, so an answer at the prompt sticks.
+
+    This is how ``python config.py`` can turn a setting off for you instead of sending you into an
+    editor. Plain literals only (``True``/``False``, a number, a string, ``None``), and only a
+    setting that already has a line of its own; the comment above it is left exactly as it was.
+    ``False`` if the file already said that. Also updates the value for the rest of this run.
+    """
+    if not isinstance(value, (bool, int, float, str, type(None))):
+        raise ValueError(f"set_setting writes plain literals, not {type(value).__name__}")
+    path = CONFIG_FILE if path is None else path
+    text = path.read_text()
+    pattern = re.compile(rf"^{re.escape(name)}[ \t]*=.*$", re.MULTILINE)
+    if not pattern.search(text):
+        raise LookupError(f"no `{name} = ...` line in {path.name}")
+    updated = pattern.sub(lambda _: f"{name} = {value!r}", text, count=1)
+    if updated == text:
+        return False
+    path.write_text(updated)
+    globals()[name] = value
+    return True
+
+
+@dataclass
+class Gap:
+    """Something the solver wants that isn't there, and the one question that fixes it.
+
+    ``fix`` asks and then does it, returning whether it worked (``None`` = nothing to offer).
+    ``manually`` is the same thing done by hand, for a run with no terminal to ask in.
+    """
+
+    name: str
+    what: str
+    fix: Callable[[], bool] | None = None
+    manually: str = ""
+
+
+def _hf_home() -> Path:
+    return Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+
+
+def _cached_model(model: str = "") -> Path | None:
+    """Where Hugging Face has already put this model's weights, if it has."""
+    found = sorted(_hf_home().glob(f"**/models--{(model or MODEL).replace('/', '--')}"))
+    return found[0] if found else None
+
+
+def _size_hint(model: str = "") -> str:
+    """``~3 GB`` from a name like ``Qwen/Qwen2.5-1.5B``: roughly two bytes a parameter."""
+    found = re.search(r"(\d+(?:\.\d+)?)[bB]\b", (model or MODEL).split("/")[-1])
+    return f"~{2 * float(found.group(1)):.0f} GB" if found else "~1-15 GB"
+
+
+def install_packages() -> bool:
+    """Offer to run ``pip install -r requirements.txt`` here, with pip's own output."""
+    import importlib
     import importlib.util
-    import sys
-    from pathlib import Path
+    import subprocess
+
+    from wof import term
+
+    print("    torch is the bulk of it. On Linux with no GPU, install the CPU-only build first:\n"
+          "      pip install torch --index-url https://download.pytorch.org/whl/cpu\n"
+          "    (docs/setup.md). On an NVIDIA card or a Mac, the default build is the right one.")
+    if not term.ask_yes_no("Run `pip install -r requirements.txt` now?"):
+        return False
+    print()
+    code = subprocess.call([sys.executable, "-m", "pip", "install", "-r", str(REQUIREMENTS)])
+    importlib.invalidate_caches()
+    if code != 0:
+        print(f"    pip exited {code}, so nothing here changed. See docs/setup.md.")
+        return False
+    return all(importlib.util.find_spec(m) is not None for m in ("torch", "transformers"))
+
+
+def download_model() -> bool:
+    """Offer to fetch the weights now rather than in the middle of the first puzzle."""
+    from wof import term
+
+    if not term.ask_yes_no(f"Download {MODEL} now ({_size_hint()})?"):
+        return False
+    print(f"\n    into {_hf_home()} — Hugging Face prints its own progress below.\n")
+    try:
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError:  # old transformers, or hub not installed: load it the long way instead
+            snapshot_download = None
+        if snapshot_download is not None:
+            snapshot_download(MODEL)
+        else:
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            AutoTokenizer.from_pretrained(MODEL)
+            AutoModelForCausalLM.from_pretrained(MODEL)
+    except Exception as e:
+        print(f"    that failed: {type(e).__name__}: {e}\n"
+              f"    docs/setup.md covers proxies, offline machines and running out of disk.")
+        return False
+    with term.step("model", width=LABEL) as s:
+        s.ok(MODEL, "downloaded" if _cached_model() else "fetched, but not where this expected it")
+    return _cached_model() is not None
+
+
+def enter_api_key() -> bool:
+    """Ask for a TypeSafe API key, save it to ``.env``, and offer to check it against the API.
+
+    The judge is the one feature that needs a secret, and a secret is the one thing that can't live
+    in ``config.py``, because that file is tracked by git. So it goes in ``.env`` instead, which
+    ``load_env_file`` reads on every run — nothing to export, nothing to edit.
+    """
+    from wof import judge as judge_mod
+    from wof import term
+
+    env = judge_mod.API_KEY_ENV
+    print("    The judge asks a second model whether each candidate is real English, which is what\n"
+          "    stops the solver confidently guessing board-fitting junk. It needs a key from\n"
+          "    https://typesafe.ai — docs/setup.md says what it costs. Everything works without it.")
+    if not term.ask_yes_no("Enter a TypeSafe API key now?"):
+        if term.ask_yes_no("Turn the judge off in config.py instead, so this stops asking?"):
+            try:
+                set_setting("USE_JUDGE", False)
+            except (LookupError, OSError) as e:  # a read-only checkout, or an edited-away line
+                print(f"    couldn't edit {CONFIG_FILE.name} ({e}); set USE_JUDGE = False yourself.")
+            else:
+                print(f"    {term.mark('ok')} USE_JUDGE = False in {CONFIG_FILE.name}. "
+                      f"Set it back to True whenever you get a key.")
+        return False
+    key = _clean_key(term.ask_secret(f"paste the key for {env} (not echoed, Enter to cancel): "))
+    if not key:
+        print("    nothing entered, so nothing was saved.")
+        return False
+    if problem := _key_problem(key):
+        print(f"    that doesn't look like a key ({problem}), so nothing was saved.")
+        return False
+    saved = save_env_value(env, key)
+    print(f"    {term.mark('ok')} saved to {saved.name} (git-ignored, readable only by you) and "
+          f"set for this run.\n"
+          f"      config.py, play.py and explore.py all read it from there from now on; an\n"
+          f"      `export {env}=...` in your shell still takes precedence if you prefer that.")
+    if term.ask_yes_no("Check it against the API now (one question, a fraction of a cent)?", default=True):
+        return _check_key()
+    print(f"  {term.mark('ok')} {'answer judge':<{LABEL}}  on   {env} from {saved.name}")
+    return True
+
+
+def _clean_key(text: str) -> str:
+    """What people actually paste: the key, or ``TYPESAFE_API_KEY=key``, or either in quotes."""
+    key = text.strip().strip('"').strip("'").strip()
+    if "=" in key and key.split("=", 1)[0].strip().isupper():
+        key = key.split("=", 1)[1].strip().strip('"').strip("'")
+    return key.strip()
+
+
+def _key_problem(key: str) -> str:
+    """Why this can't be an API key, or ``""`` if it might be one."""
+    if any(c.isspace() for c in key):
+        return "it has whitespace in it"
+    if len(key) < 8:
+        return "it's too short"
+    return ""
+
+
+def _check_key() -> bool:
+    """One real question to the API, so a mistyped key shows up now and not mid-game."""
+    from wof import judge as judge_mod
+    from wof import term
+    from wof.puzzles import Clue
+
+    with term.step("checking the key", width=LABEL, show_seconds=0.0) as s:
+        try:
+            scores = judge_mod.JevJudge(JUDGE_MODEL, cache_path=None, max_retries=1).judge(
+                ["SMALL TALK"], Clue("PHRASE"))
+            s.label = "answer judge"  # renamed only now, so the wait itself says what it's doing
+            s.ok("on", f'it rates "Small Talk" {next(iter(scores.values())):.0%} real English')
+            return True
+        except Exception as e:
+            s.label = "answer judge"
+            s.fail("key refused", f"{type(e).__name__}: {e}")
+            print(f"    the key is in {ENV_FILE.name} all the same: replace it there, or run this again.")
+            return False
+
+
+# =====================================================================================
+# python config.py — check the setup, fill in what's missing, print every setting
+# =====================================================================================
+# The settings, grouped by what they actually do rather than by where they sit in this file: the
+# word search's knobs together, the fill pass's together, the judge's together. `settings()` is
+# that grouping, and the only list of setting names in the repo — a new setting added above belongs
+# in one of these groups (tests/test_config.py checks that none is left out).
+
+LABEL = 22  # the label column, so the setup lines and their marks line up
+
+SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("the model", "which language model, where it runs, what it keeps between calls",
+     ("MODEL", "DEVICE", "PROMPT_CACHE")),
+    ("the puzzles and the prompt", "what the model reads before this board",
+     ("PUZZLES_FILE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
+      "EXAMPLE_REVEAL", "SHOW_CALLED")),
+    ("the word search", "how widely it hunts for whole answers that fit the board",
+     ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE")),
+    ("filling one word", "trying a word list in the last open board word (wof/slots.py)",
+     ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE")),
+    ("calling a letter", "which letter each turn, and what carries over to the next one",
+     ("POLICY", "KIND", "CARRY", "GAME_SAMPLES")),
+    ("solving", "how sure it has to be before it guesses the whole answer",
+     ("SOLVE_AT", "SOLVE_MIN_TOP", "SOLVE_SIGNAL")),
+    ("the answer judge", "a second model's opinion: real English, or board-fitting junk?",
+     ("USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT", "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE")),
+    ("timing", "the step stopwatch, and the report at the end of a game",
+     ("TIMING", "TIMING_DEPTH", "TIMING_MIN_SECONDS")),
+)
+
+
+def settings() -> dict[str, object]:
+    """Every setting's current value, in the order ``SETTING_GROUPS`` prints them."""
+    return {name: globals()[name] for _, _, names in SETTING_GROUPS for name in names}
+
+
+def check_setup() -> list[Gap]:
+    """One line per thing the solver needs, each spinning while it's worked out.
+
+    Returns the gaps: what's missing, and what could be done about it (``offer_fixes``).
+    """
+    import importlib.util
 
     from wof import judge as judge_mod
+    from wof import term
 
-    def line(label, value, note=""):
-        print(f"  {label:<22} {value}" + (f"   {note}" if note else ""))
+    gaps: list[Gap] = []
+    have = {m: importlib.util.find_spec(m) is not None for m in ("torch", "transformers")}
 
-    print("\n── SETUP " + "─" * 71)
-    line("python", f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-         "3.10+ needed")
-    have_torch = importlib.util.find_spec("torch") is not None
-    have_tf = importlib.util.find_spec("transformers") is not None
-    if have_torch and have_tf:
-        import torch
-        where = ("cuda (GPU)" if torch.cuda.is_available()
-                 else "mps (Apple Silicon)" if torch.backends.mps.is_available() else "cpu")
-        line("torch / transformers", "installed", f"will run on: {DEVICE or where}")
-    else:
-        line("torch / transformers", "MISSING", "pip install -r requirements.txt")
-    home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
-    cached = sorted(home.glob(f"**/models--{MODEL.replace('/', '--')}"))
-    line("model", MODEL, "already downloaded" if cached else "will download on first use (~1-15 GB)")
-    key = bool(os.environ.get(judge_mod.API_KEY_ENV))
-    line("answer judge", "on" if (USE_JUDGE and key) else "off",
-         "" if (USE_JUDGE and key) else
-         (f"no {judge_mod.API_KEY_ENV} set (optional; see docs/setup.md)" if USE_JUDGE
-          else "USE_JUDGE = False in config.py"))
-    try:
-        ps = puzzles()
-        cats = ps.categories()
-        line("puzzles", f"{len(ps.play)} to play, {len(ps.examples)} as prompt examples",
-             f"{len(cats)} categories")
-    except Exception as e:  # a broken or missing puzzle file should say so here, not mid-game
-        line("puzzles", "FAILED", str(e))
+    with term.step("python", width=LABEL) as s:
+        v = sys.version_info
+        (s.ok if v >= (3, 10) else s.fail)(f"{v.major}.{v.minor}.{v.micro}", "3.10+ needed")
 
-    print("\n── SETTINGS " + "─" * 68)
-    for name in ("MODEL", "DEVICE", "PROMPT_CACHE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
-                 "EXAMPLE_REVEAL", "SHOW_CALLED", "BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP",
-                 "CASE", "POLICY", "KIND", "CARRY", "FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS",
-                 "FILL_MIN_CONFIDENCE",
-                 "SOLVE_AT", "SOLVE_MIN_TOP",
-                 "SOLVE_SIGNAL", "GAME_SAMPLES", "USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT",
-                 "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE", "TIMING", "TIMING_DEPTH",
-                 "TIMING_MIN_SECONDS"):
-        value = globals()[name]
-        print(f"  {name:<22} " + (str(value) if isinstance(value, Path) else repr(value)))
-    print("\nedit config.py to change any of these, then:  python play.py   (or open explore.py)\n")
+    with term.step("torch / transformers", width=LABEL) as s:
+        if all(have.values()):
+            import torch  # the slow import this whole spinner exists for
 
+            where = ("cuda (GPU)" if torch.cuda.is_available()
+                     else "mps (Apple Silicon)" if torch.backends.mps.is_available() else "cpu")
+            s.ok("installed", f"will run on: {DEVICE or where}")
+        else:
+            absent = [m for m, ok in have.items() if not ok]
+            missing = " and ".join(absent)
+            s.fail("MISSING", f"no {missing}")
+            gaps.append(Gap("packages", f"{missing} {'are' if len(absent) > 1 else 'is'} not "
+                                        f"installed, so nothing can run the model.",
+                            install_packages, "pip install -r requirements.txt"))
+
+    with term.step("model", width=LABEL) as s:
+        if _cached_model():
+            s.ok(MODEL, "already downloaded")
+        else:
+            s.warn(MODEL, f"not downloaded ({_size_hint()} on first use)")
+            gaps.append(Gap("model", f"{MODEL} isn't downloaded: the first run stops and fetches "
+                                     f"it ({_size_hint()}), which is fine if you don't mind waiting.",
+                            download_model if all(have.values()) else None))
+
+    with term.step("answer judge", width=LABEL) as s:
+        env = judge_mod.API_KEY_ENV
+        if not USE_JUDGE:
+            s.skip("off", "USE_JUDGE = False in config.py")
+        elif os.environ.get(env):
+            s.ok("on", f"{env} set" + (f" (from {ENV_FILE.name})" if env in ENV_LOADED else ""))
+        else:
+            s.warn("off", f"no {env} set (optional; see docs/setup.md)")
+            gaps.append(Gap("judge_key", f"USE_JUDGE is on but there's no {env}, so the solver plays "
+                                         f"without the judge.",
+                            enter_api_key, f"export {env}=..."))
+
+    with term.step("puzzles", width=LABEL) as s:
+        try:
+            ps = puzzles()
+            s.ok(f"{len(ps.play)} to play, {len(ps.examples)} as prompt examples",
+                 f"{len(ps.categories())} categories")
+        except Exception as e:  # a broken or missing puzzle file should say so here, not mid-game
+            s.fail("FAILED", str(e))
+            gaps.append(Gap("puzzles", f"the puzzle file didn't load: {e}", None,
+                            "check PUZZLES_FILE, or restore data/puzzles.json"))
+    return gaps
+
+
+def offer_fixes(gaps: list[Gap], ask: bool | None = None) -> None:
+    """Say what's missing and, when there's someone to ask, offer to fix each one right here.
+
+    ``ask``: ``None`` = only in a terminal (``wof.term.interactive``). With nobody to answer — a
+    redirected run, CI, a notebook — it just prints the gap and the command that fixes it.
+    """
+    from wof import term
+
+    if not gaps:
+        return
+    ask = term.interactive() if ask is None else ask
+    term.rule("WHAT'S MISSING")
+    for gap in gaps:
+        print(f"\n  {term.mark('warn')} {gap.what}")
+        fixed = bool(ask and gap.fix is not None and gap.fix())
+        if not fixed and gap.manually:
+            print(f"    by hand:  {gap.manually}")
+    if not ask and any(gap.fix for gap in gaps):
+        print("\n  `python config.py` in a terminal offers to do these for you.")
+    print()
+
+
+def print_settings() -> None:
+    """Every setting, in functional groups (``SETTING_GROUPS``)."""
+    from wof import term
+
+    term.rule("SETTINGS")
+    for title, what, names in SETTING_GROUPS:
+        print(f"\n  {title}  —  {what}")
+        for name in names:
+            value = globals()[name]
+            print(f"    {name:<{LABEL}} " + (str(value) if isinstance(value, Path) else repr(value)))
+
+
+def status(fix: bool | None = None) -> None:
+    """``python config.py``: check the setup, offer to fill in the gaps, print every setting.
+
+    ``fix``: ask the questions (default: only when there's a terminal to ask in).
+    """
+    from wof import term
+
+    term.rule("SETUP")
+    offer_fixes(check_setup(), ask=fix)
+    print_settings()
+    print(f"\nedit {CONFIG_FILE.name} to change any of these, then:  python play.py   "
+          f"(or open explore.py)\n")
+
+
+# A key typed in once is in the environment for every later run, so this is read on import.
+ENV_LOADED = load_env_file()
 
 if __name__ == "__main__":
     status()

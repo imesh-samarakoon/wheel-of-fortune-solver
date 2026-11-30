@@ -1,4 +1,9 @@
-"""config.py is the user-facing surface, so check that its settings really reach the solver."""
+"""config.py is the user-facing surface: check that its settings really reach the solver, and that
+`python config.py` reports the setup, offers to fill in what's missing, and prints every setting."""
+
+import os
+import pathlib
+import re
 
 import pytest
 
@@ -96,3 +101,257 @@ def test_the_bundled_puzzles_and_their_word_list_load():
     assert len(vocab) > 100
     board = Board.from_answer("A WISH COME TRUE", set("AELOR"))
     assert board.template == "A ____ _O_E _R_E"
+
+
+# --- `python config.py`: the checks, the questions, and the grouped printout -----------------------
+
+def all_setting_names() -> set[str]:
+    """Every ALL-CAPS setting assigned in config.py, as the file itself spells them."""
+    source = pathlib.Path(config.__file__).read_text()
+    found = set(re.findall(r"^([A-Z][A-Z0-9_]*)[ \t]*=", source, re.MULTILINE))
+    return found - {"HERE", "CONFIG_FILE", "ENV_FILE", "REQUIREMENTS", "LABEL", "SETTING_GROUPS",
+                    "ENV_LOADED"}  # the file's own plumbing, not settings anyone tunes
+
+
+def test_every_setting_is_printed_in_exactly_one_group():
+    """A setting added above but left out of SETTING_GROUPS would never be printed. Catch it here."""
+    grouped = [name for _, _, names in config.SETTING_GROUPS for name in names]
+    assert len(grouped) == len(set(grouped)), "a setting is in two groups"
+    assert set(grouped) == all_setting_names()
+    assert list(config.settings()) == grouped
+
+
+def test_the_groups_are_functional_and_keep_each_feature_together():
+    groups = {title: names for title, _, names in config.SETTING_GROUPS}
+    assert "BEAMS" in groups["the word search"] and "KEEP" in groups["the word search"]
+    assert all(n.startswith("FILL_") for n in groups["filling one word"])
+    assert all(n.startswith("JUDGE_") or n == "USE_JUDGE" for n in groups["the answer judge"])
+    assert all(n.startswith("SOLVE_") for n in groups["solving"])
+    assert all(n.startswith("TIMING") for n in groups["timing"])
+
+
+def test_print_settings_prints_a_heading_per_group_then_its_settings(capsys):
+    config.print_settings()
+    out = capsys.readouterr().out
+    for title, what, names in config.SETTING_GROUPS:
+        assert f"  {title}  —  {what}" in out
+        for name in names:
+            assert f"    {name:<22} " in out
+    assert out.index("the word search") < out.index("BEAMS") < out.index("the answer judge")
+
+
+def test_the_setup_block_is_one_marked_line_per_check(capsys):
+    gaps = config.check_setup()
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    labels = [line.split()[1] for line in lines]
+    assert labels[:2] == ["python", "torch"] and "puzzles" in " ".join(labels)
+    assert all(line.startswith(("  ✓", "  ✗", "  ·", "  !")) for line in lines), lines
+    assert all(isinstance(gap, config.Gap) for gap in gaps)
+
+
+def test_a_missing_api_key_is_a_gap_that_offers_to_take_one(monkeypatch):
+    from wof import judge as judge_mod
+
+    monkeypatch.delenv(judge_mod.API_KEY_ENV, raising=False)
+    monkeypatch.setattr(config, "USE_JUDGE", True)
+    gap = next(g for g in config.check_setup() if g.name == "judge_key")
+    assert gap.fix is config.enter_api_key and judge_mod.API_KEY_ENV in gap.what
+
+    monkeypatch.setattr(config, "USE_JUDGE", False)  # off on purpose: nothing to fix
+    assert not [g for g in config.check_setup() if g.name == "judge_key"]
+
+
+def test_with_nobody_to_ask_the_gaps_say_what_to_do_by_hand(capsys):
+    gap = config.Gap("judge_key", "there's no key", lambda: pytest.fail("it asked"), "export KEY=...")
+    config.offer_fixes([gap], ask=False)
+    out = capsys.readouterr().out
+    assert "there's no key" in out and "by hand:  export KEY=..." in out
+    assert "python config.py" in out  # ... and that the CLI can do it for you
+    config.offer_fixes([], ask=True)
+    assert capsys.readouterr().out == ""  # nothing missing, nothing printed
+
+
+def test_a_gap_that_is_fixed_does_not_also_print_the_manual_way(capsys):
+    config.offer_fixes([config.Gap("judge_key", "there's no key", lambda: True, "export KEY=...")],
+                       ask=True)
+    assert "by hand" not in capsys.readouterr().out
+
+
+def test_entering_a_key_saves_it_to_env_and_uses_it_right_away(monkeypatch, tmp_path, capsys):
+    """The point of the question: no editor, no export, and the judge is on for the next run."""
+    from wof import judge as judge_mod
+    from wof import term
+
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    monkeypatch.delenv(judge_mod.API_KEY_ENV, raising=False)
+    monkeypatch.setattr(term, "ask_yes_no", lambda q, default=False: "Enter" in q)  # yes, then no
+    monkeypatch.setattr(term, "ask_secret", lambda *a, **k: ' "sk-test-abcdef123456" ')
+
+    assert config.enter_api_key() is True
+    assert os.environ[judge_mod.API_KEY_ENV] == "sk-test-abcdef123456"
+    assert env_file.read_text().endswith(f"{judge_mod.API_KEY_ENV}=sk-test-abcdef123456\n")
+    assert oct(env_file.stat().st_mode)[-3:] == "600"  # nobody else's to read
+    assert ".env" in capsys.readouterr().out
+    assert config.make_judge(quiet=True) is not None  # the judge is on, in this very run
+
+
+def test_a_key_that_cannot_be_a_key_is_not_saved(monkeypatch, tmp_path, capsys):
+    from wof import term
+
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(term, "ask_yes_no", lambda q, default=False: "Enter" in q)
+    for pasted, why in [("", "nothing entered"), ("   ", "nothing entered"),
+                        ("sk test 123456", "whitespace"), ("sk-123", "too short")]:
+        monkeypatch.setattr(term, "ask_secret", lambda *a, **k: pasted)
+        assert config.enter_api_key() is False
+        assert why in capsys.readouterr().out
+    assert not (tmp_path / ".env").exists()
+
+
+def test_a_pasted_export_line_is_understood_as_the_key():
+    assert config._clean_key('TYPESAFE_API_KEY="sk-test-123456"') == "sk-test-123456"
+    assert config._clean_key("  'sk-test-123456'  ") == "sk-test-123456"
+    assert config._clean_key("sk-test-123456") == "sk-test-123456"
+
+
+def test_declining_the_key_offers_to_turn_the_judge_off_instead(monkeypatch, tmp_path, capsys):
+    from wof import term
+
+    copy = tmp_path / "config.py"
+    copy.write_text(pathlib.Path(config.__file__).read_text())
+    monkeypatch.setattr(config, "CONFIG_FILE", copy)
+    monkeypatch.setattr(config, "USE_JUDGE", True)  # restored by monkeypatch, which set_setting edits
+    monkeypatch.setattr(term, "ask_yes_no", lambda q, default=False: "Turn the judge off" in q)
+
+    assert config.enter_api_key() is False
+    assert "USE_JUDGE = False" in capsys.readouterr().out
+    assert "\nUSE_JUDGE = False\n" in copy.read_text()
+    assert config.USE_JUDGE is False  # and for the rest of this run
+
+
+def test_set_setting_rewrites_one_line_and_leaves_the_comments_alone(monkeypatch, tmp_path):
+    copy = tmp_path / "config.py"
+    copy.write_text(pathlib.Path(config.__file__).read_text())
+    monkeypatch.setattr(config, "BEAMS", config.BEAMS)  # set_setting also updates the live value
+    monkeypatch.setattr(config, "MODEL", config.MODEL)
+
+    assert config.set_setting("BEAMS", 32, path=copy) is True
+    assert config.set_setting("MODEL", "Qwen/Qwen2.5-0.5B", path=copy) is True
+    assert "\nBEAMS = 32\n" in copy.read_text()
+    assert "\nMODEL = 'Qwen/Qwen2.5-0.5B'\n" in copy.read_text()
+    assert "# 16 is the sweet spot on a laptop" in copy.read_text()  # its comment survived
+    assert config.BEAMS == 32 and config.set_setting("BEAMS", 32, path=copy) is False
+
+    with pytest.raises(LookupError, match="NOT_A_SETTING"):
+        config.set_setting("NOT_A_SETTING", 1, path=copy)
+    with pytest.raises(ValueError, match="plain literals"):
+        config.set_setting("PUZZLES_FILE", pathlib.Path("/tmp/x.json"), path=copy)
+
+
+def test_the_env_file_is_a_fallback_and_never_overrides_the_shell(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("# a comment\n\nTYPESAFE_API_KEY=from-the-file\nMALFORMED\n")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "from-the-shell")
+    assert config.load_env_file(env_file) == []
+    assert os.environ["TYPESAFE_API_KEY"] == "from-the-shell"
+
+    monkeypatch.delenv("TYPESAFE_API_KEY")
+    assert config.load_env_file(env_file) == ["TYPESAFE_API_KEY"]
+    assert os.environ["TYPESAFE_API_KEY"] == "from-the-file"
+    assert config.load_env_file(tmp_path / "nothing-here") == []
+
+
+def test_saving_a_value_twice_replaces_the_line_rather_than_appending(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    config.save_env_value("TYPESAFE_API_KEY", "first", env_file)
+    config.save_env_value("OTHER", "x", env_file)
+    config.save_env_value("TYPESAFE_API_KEY", "second", env_file)
+    lines = [line for line in env_file.read_text().splitlines() if "=" in line]
+    assert lines == ["TYPESAFE_API_KEY=second", "OTHER=x"]
+    assert env_file.read_text().startswith("# Secrets")  # and it says what the file is
+
+
+def test_the_model_size_hint_comes_from_the_model_name():
+    assert config._size_hint("Qwen/Qwen2.5-0.5B") == "~1 GB"
+    assert config._size_hint("Qwen/Qwen2.5-1.5B") == "~3 GB"
+    assert config._size_hint("Qwen/Qwen2.5-7B") == "~14 GB"
+    assert config._size_hint("some/unlabelled-model") == "~1-15 GB"
+
+
+def test_nothing_is_installed_or_downloaded_without_a_yes(monkeypatch):
+    from wof import term
+
+    monkeypatch.setattr(term, "ask_yes_no", lambda *a, **k: False)
+    monkeypatch.setattr("subprocess.call", lambda *a, **k: pytest.fail("it ran pip anyway"))
+    assert config.install_packages() is False
+    assert config.download_model() is False
+
+
+def test_status_prints_the_setup_the_gaps_and_the_settings_without_asking_anything(capsys):
+    config.status(fix=False)
+    out = capsys.readouterr().out
+    assert "── SETUP " in out and "── SETTINGS " in out
+    assert "[y/N]" not in out and "[Y/n]" not in out
+    assert "the word search" in out and "edit config.py to change any of these" in out
+
+
+def test_a_yes_downloads_the_model_through_the_hub(monkeypatch, tmp_path, capsys):
+    """No network here: the hub's downloader is stubbed, so this checks the wiring and the answer."""
+    import sys
+    import types
+
+    from wof import term
+
+    asked = []
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = lambda model, **kw: asked.append(model) or str(tmp_path)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(term, "ask_yes_no", lambda *a, **k: True)
+    monkeypatch.setattr(config, "_cached_model", lambda *a: tmp_path)
+
+    assert config.download_model() is True
+    assert asked == [config.MODEL]
+    assert "downloaded" in capsys.readouterr().out
+
+
+def test_a_download_that_fails_says_so_and_changes_nothing(monkeypatch, capsys):
+    import sys
+    import types
+
+    from wof import term
+
+    hub = types.ModuleType("huggingface_hub")
+
+    def boom(model, **kw):
+        raise OSError("no space left on device")
+
+    hub.snapshot_download = boom
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(term, "ask_yes_no", lambda *a, **k: True)
+
+    assert config.download_model() is False
+    assert "no space left on device" in capsys.readouterr().out
+
+
+def test_load_model_spins_and_leaves_one_line_saying_what_it_loaded(monkeypatch, capsys):
+    """The wait the loading icon exists for. A stub model, so no weights are touched."""
+    from wof import search
+
+    class StubLLM:
+        model_name = "stub/model"
+        device = "cpu"
+        token_text = {i: "x" for i in range(1234)}
+        end_ids = [0, 1]
+
+        def __init__(self, model, device=None):
+            self.model, self.asked_device = model, device
+
+    monkeypatch.setattr(search, "LLMSolver", StubLLM)
+    solver = config.load_model()
+    assert (solver.model, solver.asked_device) == (config.MODEL, config.DEVICE)
+    assert solver.prompt_cache == config.PROMPT_CACHE
+    assert capsys.readouterr().out == ("  ✓ stub/model on cpu  1,234 of its tokens can appear "
+                                       "inside an answer, 2 can end one\n")
+    config.load_model(quiet=True)
+    assert capsys.readouterr().out == ""  # quiet is quiet: not even the result line
