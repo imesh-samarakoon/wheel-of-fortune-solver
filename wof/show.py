@@ -13,10 +13,7 @@ from .board import LETTERS, Board, normalize
 from .search import Path, SearchResult, TokenTable, show_token
 from .posterior import AnswerPosterior
 from .puzzles import Puzzle
-
-
-def _rule(title: str = "") -> None:
-    print(f"\n── {title} " + "─" * max(0, 76 - len(title)) if title else "─" * 80)
+from .term import rule as _rule
 
 
 def print_puzzle(puzzle: Puzzle, board: Board, reveal_answer: bool = False) -> None:

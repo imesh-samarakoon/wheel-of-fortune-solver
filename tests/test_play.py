@@ -1,0 +1,93 @@
+"""play.py around the model: that a game prints its turns, and that the waits get a spinner.
+
+A stub solver stands in for the real one (tests never load a model), so what's checked here is the
+wiring: the loading icon starts and stops around each turn, says which board the model is on, and
+stays silent when output isn't a terminal.
+"""
+
+import argparse
+
+import pytest
+
+import config
+import play
+from wof import term
+from wof.puzzles import from_text
+from wof.search import Path, SearchResult, TokenStep
+
+
+class Stub:
+    """Finds SMALL TALK and one near-miss, with no model anywhere near it."""
+
+    model_name = "stub"
+
+    def warm_prompt(self, prompt, shared=None):
+        pass
+
+    def beam_search(self, prompt, board, **kwargs):
+        found = [("SMALL TALK", -2.0), ("BLACK JACK", -2.4)]
+        paths = [Path(t, [TokenStep(" " + t, s, 0.0)]) for t, s in found if board.consistent(t)]
+        return SearchResult("beam", prompt, board, paths)
+
+    def score(self, prompt, board, text, case=None):
+        return Path(text, [TokenStep(" " + text, -1.0, 0.0)])
+
+    def score_many(self, prompt, board, texts, **kwargs):
+        return [self.score(prompt, board, t) for t in texts]
+
+
+class RecordingSpinner:
+    """Stands in for term.Spinner and keeps every label it was asked to show."""
+
+    labels: list[str] = []
+
+    def __init__(self, label="", **kwargs):
+        self.label = label
+        self.running = False
+
+    def start(self):
+        self.running = True
+        RecordingSpinner.labels.append(self.label)
+        return self
+
+    def stop(self, final=None):
+        self.running = False
+        return 0.0
+
+
+@pytest.fixture
+def one_puzzle(monkeypatch):
+    monkeypatch.setattr(config, "FILL_SLOTS", False)
+    monkeypatch.setattr(config, "USE_JUDGE", False)
+    monkeypatch.setattr(config, "CARRY", 0)
+    return from_text("SMALL TALK", "PHRASE")
+
+
+def args(**over):
+    return argparse.Namespace(**{"called": "", "quiet": False, "score_truth": True, **over})
+
+
+def test_a_game_prints_its_turns_and_its_summary(one_puzzle, capsys):
+    play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
+    out = capsys.readouterr().out
+    assert "── TURN 0 " in out and "GAME SUMMARY" in out and "SMALL TALK" in out
+    assert "\r" not in out  # not a terminal, so no spinner was drawn into the output
+
+
+def test_the_spinner_names_the_board_the_model_is_working_on(one_puzzle, monkeypatch):
+    """Each turn's wait says which board it is: the first one, then the board after each call."""
+    RecordingSpinner.labels = []
+    monkeypatch.setattr(term, "Spinner", RecordingSpinner)
+    play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
+    assert RecordingSpinner.labels[0] == "turn 1: the model is reading _____ ____"
+    assert RecordingSpinner.labels[1] == "turn 2: the model is reading ___LL __L_"
+
+
+def test_a_quiet_game_spins_once_with_the_puzzle_on_the_line(one_puzzle, monkeypatch, capsys):
+    RecordingSpinner.labels = []
+    monkeypatch.setattr(term, "Spinner", RecordingSpinner)
+    play.play_one(one_puzzle, Stub(), config.puzzles(), args(quiet=True), judge=None, vocab=None,
+                  label="  1/2  ")
+    assert RecordingSpinner.labels == ["  1/2  SMALL TALK [PHRASE]: playing"]
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and "SMALL TALK" in out  # one line for the whole game

@@ -8,8 +8,9 @@ and uses the answer to reweight the posterior.
 
 The default judge is **Jev** (TypeSafe AI's "System One" decision model): it answers typed
 questions with a probability instead of generating text, and one request can carry one
-question per candidate. ``JevJudge`` calls its HTTP API directly (no SDK); the key is read
-from the ``TYPESAFE_API_KEY`` environment variable and never written anywhere.
+question per candidate. ``JevJudge`` calls its HTTP API directly (no SDK); the key is only ever read
+here, from the ``TYPESAFE_API_KEY`` environment variable (``python config.py`` can put one in a
+git-ignored ``.env`` for you, which ``config.py`` loads into the environment on every run).
 Answers are cached on disk (``cache/judge_cache.json``, git-ignored), keyed by model,
 question version, clue and answer, so a game's carried-over candidates and re-runs of the same
 puzzle cost nothing. ``FixedJudge`` stands in for it in tests and offline experiments.

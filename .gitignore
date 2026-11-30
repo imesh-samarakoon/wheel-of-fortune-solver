@@ -13,3 +13,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# the TypeSafe API key, if `python config.py` saved one for you
+.env

@@ -32,7 +32,8 @@ def check_install() -> None:
     if missing:
         sys.exit(f"{' and '.join(missing)} not installed, and the solver needs a language model.\n"
                  f"  pip install -r requirements.txt\n"
-                 f"Then run `python config.py` to check the rest of the setup.")
+                 f"Or run `python config.py`: it checks the whole setup and offers to install the\n"
+                 f"packages, download the model and take an API key for the answer judge.")
 
 
 def list_puzzles(puzzles, answers: bool = False) -> None:
@@ -61,7 +62,7 @@ def ask_for_puzzle():
 
 
 def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> None:
-    from wof import show, timing
+    from wof import show, term, timing
     from wof.calling import play_letters
 
     since = len(timing.TIMER.laps)  # this puzzle's turns start here, so its report covers only them
@@ -72,11 +73,27 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
     look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab,
                               truth=puzzle.answer if args.score_truth else None)
     t0 = time.time()
-    def on_turn(turn):
-        show.print_turn(turn, timing=config.TIMING)
 
-    game = play_letters(puzzle.answer, look, start=board,
-                        on_turn=None if args.quiet else on_turn, **config.play_kwargs())
+    # A turn is seconds to minutes of the model with nothing on screen, so the wait gets the same
+    # loading icon as everything else (wof/term.py). It erases itself before the turn is printed,
+    # and says nothing at all when output isn't going to a terminal.
+    spin = term.Spinner(f"turn 1: the model is reading {board.template}")
+
+    def on_turn(turn):
+        spin.stop()
+        show.print_turn(turn, timing=config.TIMING)
+        next_board = turn.board.reveal(turn.called, puzzle.answer) if turn.called else turn.board
+        spin.label = f"turn {turn.number + 2}: the model is reading {next_board.template}"
+        spin.start()
+
+    if args.quiet:  # one line per game, so one spinner for the whole game
+        spin.label = f"{label}{puzzle.answer} [{puzzle.clue.category}]: playing"
+    spin.start()
+    try:
+        game = play_letters(puzzle.answer, look, start=board,
+                            on_turn=None if args.quiet else on_turn, **config.play_kwargs())
+    finally:
+        spin.stop()
     if args.quiet:
         from wof.calling import game_summary
         r = game_summary(game)
@@ -151,9 +168,14 @@ def main(argv=None) -> None:
     else:
         chosen = [puzzles.get(args.puzzle if args.puzzle is not None else "random", seed=args.seed)]
 
-    solver = config.load_model()
+    solver = config.load_model()   # spins while it loads, then says what it loaded and where
     judge = config.make_judge()
-    vocab = config.fill_vocab(puzzles.examples) if config.FILL_SLOTS else None
+    vocab = None
+    if config.FILL_SLOTS:
+        from wof import term
+
+        with term.spinner("reading the word list for the fill-one-word pass"):
+            vocab = config.fill_vocab(puzzles.examples)
     if args.batch:
         print(f"\nplaying {len(chosen)} puzzles with {config.POLICY}, "
               f"{'judge on' if judge else 'no judge'}:\n")
