@@ -15,15 +15,19 @@
                                              only, fill and judge -- and compare turns, mistakes,
                                              seconds/turn
     python play.py --batch 10 --compare      the same comparison, averaged over ten puzzles
+    python play.py --compare --timing        the same, plus where each configuration's turns
+                                             spent their time (share and seconds/turn per step)
 
 By default each turn prints one line: the board, the letters called so far, how many mistakes
 have been made, and what the solver did about it. `--verbose` shows the full picture instead --
 what the solver believes, why, and how long each step took -- and `--quiet` goes the other way,
 one line for the whole game. `--compare` is for measuring the effect of the fill-one-word pass and
 the answer judge: it plays the same puzzle(s) under each combination and prints one row per
-combination, averaged if there's more than one puzzle (pair it with `--batch` for that). Settings
-(model, search width, which letter policy, whether the answer judge is on) all live in config.py —
-`python config.py` prints them and checks your setup.
+combination, averaged if there's more than one puzzle (pair it with `--batch` for that); add
+`--timing` to break each configuration's turns down by step, so you can see what's actually
+costing the seconds, not just how many of them there are. Settings (model, search width, which
+letter policy, whether the answer judge is on) all live in config.py — `python config.py` prints
+them and checks your setup.
 """
 
 from __future__ import annotations
@@ -218,6 +222,39 @@ def _warn_if_no_judge() -> None:
               "      'fill + judge' rows below have no judge either -- they'll match the baseline.\n")
 
 
+def _timing_breakdown(ranges: list[tuple[int, int]]):
+    """The turns played in these lap-index ranges of ``wof.timing.TIMER``, merged into one step
+    tree: ``(how many turns, the merged tree, or None if timing was off)``.
+
+    Index ranges rather than one ``since`` because ``_compare_many`` plays one configuration's
+    puzzles with every other configuration's turns interleaved between them (puzzle ascending,
+    then configuration), so one configuration's laps aren't contiguous in ``TIMER.laps``.
+    """
+    from wof import timing
+
+    laps = [lap for since, until in ranges for lap in timing.TIMER.laps[since:until]]
+    return len(laps), (timing.merge(laps, "turn") if laps else None)
+
+
+def _print_compare_timing(name: str, n_turns: int, span) -> None:
+    """--compare --timing: one configuration's step breakdown -- share of the turn and average
+    seconds/turn for each step, as deep as ``config.TIMING_DEPTH`` and down to
+    ``config.TIMING_MIN_SECONDS``, same as ``wof.show.print_timing``'s own table.
+    """
+    if not n_turns or span is None:
+        print(f"{name}: nothing timed (switch it on with --timing)")
+        return
+    total = span.total
+    rows = [(d, s) for d, s in span.rows(config.TIMING_DEPTH) if s.total >= config.TIMING_MIN_SECONDS][1:]
+    width = max((2 * d + len(s.name) for d, s in rows), default=4)
+    width = max(width, len("step"))
+    print(f"{name}  ({n_turns} turn{'s' * (n_turns != 1)}, {total / n_turns:.2f}s/turn average)")
+    print(_row(("step", width), ("share", 5), ("sec/turn", 8)))
+    for d, s in rows:
+        share = f"{s.total / total:.0%}" if total > 0 else "-"
+        print(_row(("  " * d + s.name, width), (share, 5), (f"{s.total / n_turns:.2f}", 8)))
+
+
 def compare_runs(chosen, puzzles, args) -> None:
     """--compare: play every puzzle in ``chosen`` once per row of ``COMPARE_RUNS``, then print a
     table averaging turns, mistakes and seconds/turn over each row.
@@ -229,7 +266,9 @@ def compare_runs(chosen, puzzles, args) -> None:
     One puzzle gets the full turn-by-turn transcript under each configuration's own heading
     (``_compare_single``); several get one table instead, a row per puzzle per configuration
     (``_compare_many``) -- a full transcript for each would be most of a screen per puzzle, which
-    doesn't scale.
+    doesn't scale. ``--timing`` (``config.TIMING`` on) also has each return a per-configuration
+    step breakdown, printed after the summary table -- where a turn's seconds went, not just how
+    many of them there were.
     """
     from wof import term
 
@@ -241,49 +280,75 @@ def compare_runs(chosen, puzzles, args) -> None:
     fill_before = config.FILL_SLOTS
     try:
         if len(chosen) == 1:
-            rows = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
+            rows, timings = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
         else:
-            rows = _compare_many(chosen, solver, puzzles, args, judge, vocab)
+            rows, timings = _compare_many(chosen, solver, puzzles, args, judge, vocab)
     finally:
         config.FILL_SLOTS = fill_before
     _print_summary_table(rows)
+    if config.TIMING:
+        print("TIMING -- where each configuration's turns spent their time\n")
+        for i, (name, _, _) in enumerate(COMPARE_RUNS):
+            if i:
+                print()
+            n_turns, span = timings[name]
+            _print_compare_timing(name, n_turns, span)
+        print()
 
 
-def _compare_single(puzzle, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
-    """One puzzle: the ordinary turn-by-turn transcript under each configuration's own heading."""
+def _compare_single(puzzle, solver, puzzles, args, judge, vocab):
+    """One puzzle: the ordinary turn-by-turn transcript under each configuration's own heading.
+
+    Returns ``(rows, timings)`` -- ``rows`` for ``_print_summary_table``, ``timings`` (name ->
+    ``_timing_breakdown`` result) for ``--timing``.
+    """
+    from wof import timing
+
     transcript_args = argparse.Namespace(**{**vars(args), "quiet": False, "verbose": False})
     rows = []
+    timings = {}
     for i, (name, fill_on, judge_on) in enumerate(COMPARE_RUNS):
         if i:
             print()
         print(f"{name}:")
         config.FILL_SLOTS = fill_on
+        since = len(timing.TIMER.laps)
         result = play_one(puzzle, solver, puzzles, transcript_args,
                           judge if judge_on else None, vocab if fill_on else None)
         rows.append((name, [result]))
-    return rows
+        timings[name] = _timing_breakdown([(since, len(timing.TIMER.laps))])
+    return rows, timings
 
 
-def _compare_many(chosen, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
+def _compare_many(chosen, solver, puzzles, args, judge, vocab):
     """Several puzzles, serial: one table, a row per puzzle per configuration, puzzle ascending,
     then configuration in ``COMPARE_RUNS`` order -- each row prints as soon as that puzzle finishes
     that configuration, so the table fills in as the games are played rather than all at once at
     the end.
+
+    Returns ``(rows, timings)``, as ``_compare_single``.
     """
+    from wof import timing
+
     widths = _many_widths(chosen)
     _print_many_header(widths)
     silent_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False, "silent": True})
     per_config: dict[str, list[dict]] = {name: [] for name, _, _ in COMPARE_RUNS}
+    ranges: dict[str, list[tuple[int, int]]] = {name: [] for name, _, _ in COMPARE_RUNS}
     n = len(chosen)
     for k, puzzle in enumerate(chosen, 1):
         for name, fill_on, judge_on in COMPARE_RUNS:
             config.FILL_SLOTS = fill_on
             label = f"{k:>3}/{n}  "
+            since = len(timing.TIMER.laps)
             result = play_one(puzzle, solver, puzzles, silent_args,
                               judge if judge_on else None, vocab if fill_on else None, label)
             per_config[name].append(result)
+            ranges[name].append((since, len(timing.TIMER.laps)))
             print(_format_many_row(puzzle, name, result, widths))
-    return [(name, per_config[name]) for name, _, _ in COMPARE_RUNS]
+    rows = [(name, per_config[name]) for name, _, _ in COMPARE_RUNS]
+    timings = {name: _timing_breakdown(ranges[name]) for name, _, _ in COMPARE_RUNS}
+    return rows, timings
 
 
 def main(argv=None) -> None:
@@ -309,6 +374,9 @@ def main(argv=None) -> None:
                     help="play the puzzle(s) 4 times -- no fill or judge, fill only, judge only, "
                          "fill and judge -- and print a table of turns, mistakes and seconds/turn "
                          "for each")
+    ap.add_argument("--timing", action="store_true",
+                    help="with --compare, also show where each configuration's turns spent "
+                         "their time: share and seconds/turn per step")
     ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
     ap.add_argument("--verbose", action="store_true",
                     help="every answer and letter probability behind each turn, timed")
@@ -317,7 +385,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     if args.compare and (args.no_judge or args.no_fill):
         ap.error("--compare already runs every combination of fill and judge; drop --no-judge/--no-fill")
-    if args.verbose:
+    if args.verbose or args.timing:
         config.TIMING = True
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
 
