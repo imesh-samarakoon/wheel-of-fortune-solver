@@ -243,13 +243,53 @@ Five things the numbers say, not all of them obvious beforehand:
   search costs far less than a *longer* board.
 
 Those are the numbers *before* anything was changed, which is what makes them worth writing down:
-every optimization from here is checked against them. The first two came straight off this list and
-cost no search quality at all — the prompt's KV cache is now computed once a turn and reused by
-every call in it, with the examples' part computed once a game (`LLMSolver.warm_prompt`,
-`prompt_parts`, `config.PROMPT_CACHE`), and the answers carried from last turn go through
-`score_many` in one batch instead of one full pass each. `PROMPT_CACHE = 0` restores the old path
-for comparing against the table above; reusing a cache moves an answer's log-probability by ~2e-5,
-the same tokens through differently shaped matmuls.
+every optimization from here is checked against them.
+
+### The first two changes: stop re-running the prompt
+
+Both came straight off that list, and neither changes what the solver looks at.
+
+**The prompt's KV cache is kept.** `beam_search`, `score_many` and every `score` used to begin by
+running the whole prompt and throw the cache away on return. Now a turn puts the prompt through the
+model once (`LLMSolver.warm_prompt`, called by `LLMTurnSolver`) and every call in that turn copies
+that cache. `prompt_parts` splits the prompt into the part that is the same all game (the header and
+the worked examples) and this board's own block, so each later turn only runs its own block on top of
+the shared part's cache — unless `example_reveal="same"` rewrites the examples every turn, in which
+case there is nothing to share and the shared pass is skipped. Measured on the 1.5B model here:
+
+| | |
+|---|---|
+| run the whole ~250-token prompt | 1837 ms |
+| copy a cache it already has | **2.6 ms** |
+| extend the shared part with one turn's own block | **505 ms** |
+
+**Carried answers go through in one batch.** `CARRY = 10` re-scored last turn's answers with
+`score`, one full prompt pass each; it now hands them all to `score_many`, which is one pass of one
+row per answer after the prompt. `score` itself is now `score_many` for a single answer.
+
+What that did to the 7-turn game, same puzzle, same settings, same machine:
+
+| | before | after |
+|---|---|---|
+| the whole game | 221.3 s | **156.4 s** (-29%) |
+| one turn | 31.6 s | **22.3 s** |
+| forward passes | 205 | 190, and far smaller |
+| carry last turn's answers | 29.0 s | **1.6 s** |
+| score the true answer | 13.1 s | **2.2 s** |
+| the prompt itself | 22.7 s, inside the calls | **5.2 s** (one 2.2 s pass, then ~0.44 s a turn) |
+| fill one word | 93.0 s | 78.9 s |
+| beam search | 86.1 s | 68.5 s |
+
+The fill and search lines are mostly their own prompt pass moving out of them; like for like they ran
+about 5% faster in the second run, which is this machine's run-to-run spread, not the change.
+`BREAK THE ICE`, two turns and nothing to carry, went 54.0 s to 48.4 s.
+
+**It is the same solver.** Both games replayed character for character — every candidate,
+probability, letter and call — with only the printed seconds different. A 16-beam search scored with
+a kept cache against a rebuilt one finds the same 64 answers in the same order, the largest
+difference in any answer's log P being 2.6e-05: the same tokens through differently shaped matmuls.
+`config.PROMPT_CACHE = 0` restores the old path exactly, for anyone reproducing numbers measured
+before it.
 
 ## 10. What this is not
 

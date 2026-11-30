@@ -6,8 +6,8 @@ import pytest
 
 from wof.board import Board
 from wof.puzzles import Clue, Puzzle
-from wof.search import (Path, SearchResult, TokenStep, build_prompt, example_reveals, styled,
-                        title_case)
+from wof.search import (Path, SearchResult, TokenStep, build_prompt, example_reveals, prompt_parts,
+                        styled, title_case)
 
 
 def test_prompt_contents():
@@ -18,6 +18,24 @@ def test_prompt_contents():
     assert "Board: ____ _________" in p
     assert p.endswith("Category: PERSON\nHint: H\nYear: 1983\nContext: C\nBoard: T__ _______\nAnswer:")
     assert "Board:" not in build_prompt(Clue("PERSON"), board, show_board=False)
+
+
+def test_prompt_parts_split_the_prompt_where_it_stops_changing():
+    """The two parts are exactly the prompt, and only the second changes as a game goes on."""
+    ex = [Puzzle("BURT LANCASTER", Clue("PERSON", year="1983")), Puzzle("TOM HANKS", Clue("PERSON"))]
+    clue = Clue("PHRASE")
+    empty, called = Board.from_answer("SMALL TALK"), Board.from_answer("SMALL TALK", {"A", "Z"})
+    first, block = prompt_parts(clue, empty, ex)
+    assert first + block == build_prompt(clue, empty, ex)
+    # a later turn: the same examples, a different board
+    first_later, block_later = prompt_parts(clue, called, ex)
+    assert first_later == first and block_later != block
+    assert "Board: _____ ____" in block and "Board: __A__ _A__" in block_later
+    assert "Burt Lancaster" in first and "Answer:" in block
+    # ... unless the examples' own boards are rebuilt from the target board every turn
+    same = [prompt_parts(clue, b, ex, example_called=example_reveals(ex, b, "same"))[0]
+            for b in (empty, called)]
+    assert same[0] != same[1]
 
 
 def test_the_prompt_never_shows_the_target_answer():

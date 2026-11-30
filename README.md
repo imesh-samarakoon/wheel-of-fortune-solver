@@ -56,7 +56,7 @@ cd wheel-of-fortune-solver
 python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt                        # pulls in PyTorch
 python config.py                                       # prints every setting and what's missing
-python -m pytest -q                                    # 99 tests, no model or network needed
+python -m pytest -q                                    # 108 tests, no model or network needed
 ```
 
 The first solver run downloads the model itself (~3 GB for the 1.5B default) into
@@ -114,33 +114,36 @@ timed (`wof/timing.py`) and each game ends with the breakdown: a line per turn, 
 every turn added up, with the model's own forward passes separated from the Python around them.
 
 ```
-── TIMING   BREAK THE ICE   2 turns, 54.0s in all ──────────────────────────────
-  27.0s a turn on average, slowest 41.9s, fastest 12.1s.  A contestant on the show calls a letter in about 3-5s.
-  the model itself ran 52.4s of that (97%), in 46 forward passes of 1,623 rows (1138ms a pass); the other 1.62s is everything around them.
+── TIMING   BREAK THE ICE   2 turns, 48.4s in all ──────────────────────────────
+  24.2s a turn on average, slowest 34.8s, fastest 13.5s.  A contestant on the show calls a letter in about 3-5s.
+  the model itself ran 46.1s of that (95%), in 46 forward passes of 1,623 rows (1002ms a pass); the other 2.27s is everything around them.
 
   per turn   (its steps, biggest first, while they are worth 2% of the turn)
-  turn 0   _____ ___ ___     12.1s   beam search 10.4s · score the true answer 1.73s
-  turn 1   __E__ __E __E     41.9s   fill a word 29.3s · beam search 10.7s · score the true answer 1.92s
+  turn 0   _____ ___ ___     13.5s   beam search 9.61s · the prompt through the model 3.03s · the rest of the prompt through the model 0.68s
+  turn 1   __E__ __E __E     34.8s   fill a word 26.2s · beam search 8.07s
 
   every step, all 2 turns added up
-  step                                 calls     total      self  share      each   counted
-  turn                                     2     54.0s     0.00s   100%     27.0s
-    fill a word                            2     29.3s     0.01s    54%     14.6s
-      score the answers                    1     29.2s     0.08s    54%     29.2s
-        forward                           13     26.3s     26.3s    49%     2.02s   13 passes, 386 rows, 1,866 tokens
-        the prompt through the model       1     2.27s     0.01s     4%     2.27s   241 prompt_tokens
-    beam search                            2     21.0s     0.02s    39%     10.5s   128 answers
-      the beams through the model         28     16.8s     0.04s    31%     0.60s   1,232 beams
-      the prompt through the model         2     4.01s     0.00s     7%     2.00s   474 prompt_tokens
-    score the true answer                  2     3.64s     0.00s     7%     1.82s
+  step                                         calls     total      self  share      each   counted
+  turn                                             2     48.4s     0.01s   100%     24.2s
+    fill a word                                    2     26.2s     0.01s    54%     13.1s
+      score the answers                            1     26.1s     0.07s    54%     26.1s
+        forward                                   13     25.4s     25.4s    53%     1.96s   13 passes, 386 rows, 1,866 tokens
+    beam search                                    2     17.7s     0.01s    37%     8.84s   128 answers
+      the beams through the model                 28     16.8s     0.03s    35%     0.60s   1,232 beams
+    the prompt through the model                   1     3.03s     0.00s     6%     3.03s   219 prompt_tokens
+    the rest of the prompt through the model       2     1.04s     0.01s     2%     0.52s   36 prompt_tokens, 438 shared_tokens
+    score the true answer                          2     0.38s     0.00s     1%     0.19s
     ...
 ```
 
 `self` is the time a step spent on its own rather than in the steps below it, so the Python around
 the model is never hidden inside it. [`docs/how-it-works.md`](docs/how-it-works.md#9-where-the-seconds-go)
-reads the numbers above. `config.TIMING = False` (or `play.py --no-timing`) turns it off, `TIMING_DEPTH`
-and `TIMING_MIN_SECONDS` shorten the report, and `game.turns[i].info["timing"]` is one turn's own
-tree if you want the numbers rather than the printout.
+reads the numbers above, and what the first two optimizations off them did: keeping the prompt's KV
+cache and batching the answers carried between turns took a 7-turn game from 221 s to 156 s without
+changing a single probability (`config.PROMPT_CACHE`). `config.TIMING = False` (or
+`play.py --no-timing`) turns the report off, `TIMING_DEPTH` and `TIMING_MIN_SECONDS` shorten it, and
+`game.turns[i].info["timing"]` is one turn's own tree if you want the numbers rather than the
+printout.
 
 ## Reading the code
 
@@ -173,7 +176,7 @@ wof/
   show.py            every printout
 data/puzzles.json    101 puzzles to play + 208 kept aside as prompt examples
 data/words.txt       43,653 common English words, for filling a single open board word
-tests/               99 tests, no model needed
+tests/               108 tests, no model needed
 ```
 
 ## Caveats
