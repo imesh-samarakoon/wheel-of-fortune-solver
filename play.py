@@ -15,15 +15,19 @@
                                              only, fill and judge -- and compare turns, mistakes,
                                              seconds/turn
     python play.py --batch 10 --compare      the same comparison, averaged over ten puzzles
+    python play.py --batch 10 --compare --parallel  the same, but the 4 configurations run at
+                                             once as separate processes, each with its own model
 
 By default each turn prints one line: the board, the letters called so far, how many mistakes
 have been made, and what the solver did about it. `--verbose` shows the full picture instead --
 what the solver believes, why, and how long each step took -- and `--quiet` goes the other way,
 one line for the whole game. `--compare` is for measuring the effect of the fill-one-word pass and
 the answer judge: it plays the same puzzle(s) under each combination and prints one row per
-combination, averaged if there's more than one puzzle (pair it with `--batch` for that). Settings
-(model, search width, which letter policy, whether the answer judge is on) all live in config.py —
-`python config.py` prints them and checks your setup.
+combination, averaged if there's more than one puzzle (pair it with `--batch` for that).
+`--parallel` runs those 4 combinations as separate processes instead of one after another --
+faster, at the cost of loading the model 4 times over (4x the memory, 4x the load time, paid up
+front). Settings (model, search width, which letter policy, whether the answer judge is on) all
+live in config.py — `python config.py` prints them and checks your setup.
 """
 
 from __future__ import annotations
@@ -167,46 +171,92 @@ COMPARE_RUNS = (
 )
 
 
-def compare_runs(chosen, solver, puzzles, args) -> None:
-    """--compare: play every puzzle in ``chosen`` once per row of ``COMPARE_RUNS``, then print a
-    table averaging turns, mistakes and seconds/turn over each row.
+def _row(*cells: tuple[str, int]) -> str:
+    """Left-justify every cell to its column's width and join with two spaces, so a header and
+    the rows under it always start each column at the same character offset."""
+    return "  ".join(f"{text:<{width}}" for text, width in cells)
 
-    Loads the judge and the fill vocabulary once (whichever rows need them), then flips
-    ``config.FILL_SLOTS`` between runs -- ``config.turn_solver`` reads it to decide whether to
-    build the fill pass at all. One puzzle gets the full turn-by-turn transcript under each
-    configuration's own heading (``_compare_single``); several get one growing table instead, a
-    row per puzzle per configuration as each finishes (``_compare_many``) -- a full transcript for
-    each would be most of a screen per puzzle, which doesn't scale.
-    """
-    from wof import term
 
-    judge = config.make_judge()
-    if judge is None:
-        print("note: no answer judge available (see `python config.py`), so the 'judge only' and\n"
-              "      'fill + judge' rows below have no judge either -- they'll match the baseline.\n")
-    with term.spinner("reading the word list for the fill-one-word pass"):
-        vocab = config.fill_vocab(puzzles.examples)
+def _many_widths(chosen) -> tuple[int, int, int]:
+    """(puzzle, category, solver version) column widths for the many-puzzle table: wide enough
+    for the longest answer/category/configuration name, or the header, whichever is wider."""
+    return (max(len("puzzle"), max(len(p.answer) for p in chosen)),
+            max(len("category"), max(len(p.clue.category) for p in chosen)),
+            max(len("solver version"), max(len(name) for name, _, _ in COMPARE_RUNS)))
 
-    fill_before = config.FILL_SLOTS
-    try:
-        if len(chosen) == 1:
-            rows = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
-        else:
-            rows = _compare_many(chosen, solver, puzzles, args, judge, vocab)
-    finally:
-        config.FILL_SLOTS = fill_before
 
-    name_width = max(len(name) for name, _ in rows)
-    print(f"\n{'solver version':<{name_width}}  {'turns':>6}  {'mistakes':>9}  {'sec/turn':>9}  solved")
+def _print_many_header(widths: tuple[int, int, int]) -> None:
+    puzzle_w, category_w, name_w = widths
+    print(_row(("puzzle", puzzle_w), ("category", category_w), ("solver version", name_w),
+               ("turns", 5), ("mistakes", 8), ("sec/turn", 8)))
+
+
+def _format_many_row(puzzle, name: str, result: dict, widths: tuple[int, int, int]) -> str:
+    puzzle_w, category_w, name_w = widths
+    return _row((puzzle.answer, puzzle_w), (puzzle.clue.category, category_w), (name, name_w),
+               (str(result["turns"]), 5), (str(result["mistakes"]), 8),
+               (f"{result['seconds_per_turn']:.1f}", 8))
+
+
+def _print_summary_table(rows: list[tuple[str, list[dict]]]) -> None:
+    """The final table every `--compare` run ends with: one row per ``COMPARE_RUNS`` entry,
+    averaged over however many puzzles were played under it."""
+    name_width = max(len("solver version"), max(len(name) for name, _ in rows))
+    print()
+    print(_row(("solver version", name_width), ("turns", 6), ("mistakes", 9), ("sec/turn", 9),
+               ("solved", 6)))
     for name, results in rows:
         n = len(results)
         avg_turns = sum(r["turns"] for r in results) / n
         avg_mistakes = sum(r["mistakes"] for r in results) / n
         avg_seconds = sum(r["seconds_per_turn"] for r in results) / n
         solved = sum(r["won"] for r in results)
-        print(f"{name:<{name_width}}  {avg_turns:>6.1f}  {avg_mistakes:>9.1f}  {avg_seconds:>9.1f}  "
-              f"{solved}/{n}")
+        print(_row((name, name_width), (f"{avg_turns:.1f}", 6), (f"{avg_mistakes:.1f}", 9),
+                   (f"{avg_seconds:.1f}", 9), (f"{solved}/{n}", 6)))
     print()
+
+
+def _warn_if_no_judge() -> None:
+    if config.make_judge(quiet=True) is None:
+        print("note: no answer judge available (see `python config.py`), so the 'judge only' and\n"
+              "      'fill + judge' rows below have no judge either -- they'll match the baseline.\n")
+
+
+def compare_runs(chosen, puzzles, args) -> None:
+    """--compare: play every puzzle in ``chosen`` once per row of ``COMPARE_RUNS``, then print a
+    table averaging turns, mistakes and seconds/turn over each row.
+
+    Serial (the default): one model, judge and fill vocabulary, loaded once and reused across all
+    4 configurations -- ``config.FILL_SLOTS`` is flipped between runs since ``config.turn_solver``
+    reads it to decide whether to build the fill pass. ``--parallel`` instead runs the 4
+    configurations as separate processes, each with its own model (``_compare_parallel``): the
+    only way to run them concurrently, since ``LLMSolver``'s caches (prompt KV cache, legal-move
+    cache) are plain dicts with no locking, so sharing one model across threads would race.
+
+    One puzzle gets the full turn-by-turn transcript under each configuration's own heading
+    (``_compare_single``); several get one table instead, a row per puzzle per configuration
+    (``_compare_many``) -- a full transcript for each would be most of a screen per puzzle, which
+    doesn't scale.
+    """
+    _warn_if_no_judge()
+    if getattr(args, "parallel", False):
+        rows = _compare_parallel(chosen, puzzles, args)
+    else:
+        from wof import term
+
+        solver = config.load_model(verbose=args.verbose)
+        judge = config.make_judge(quiet=True)
+        with term.spinner("reading the word list for the fill-one-word pass"):
+            vocab = config.fill_vocab(puzzles.examples)
+        fill_before = config.FILL_SLOTS
+        try:
+            if len(chosen) == 1:
+                rows = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
+            else:
+                rows = _compare_many(chosen, solver, puzzles, args, judge, vocab)
+        finally:
+            config.FILL_SLOTS = fill_before
+    _print_summary_table(rows)
 
 
 def _compare_single(puzzle, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
@@ -225,19 +275,16 @@ def _compare_single(puzzle, solver, puzzles, args, judge, vocab) -> list[tuple[s
 
 
 def _compare_many(chosen, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
-    """Several puzzles: one table, a row per puzzle per configuration, puzzle ascending, then
-    configuration in ``COMPARE_RUNS`` order -- each row prints as soon as that puzzle finishes
-    that configuration, so the table fills in as the games are played rather than all at once
-    at the end.
+    """Several puzzles, serial: one table, a row per puzzle per configuration, puzzle ascending,
+    then configuration in ``COMPARE_RUNS`` order -- each row prints as soon as that puzzle finishes
+    that configuration, so the table fills in as the games are played rather than all at once at
+    the end.
     """
-    n = len(chosen)
-    puzzle_width = len(str(n))
-    category_width = max(len(p.clue.category) for p in chosen)
-    name_width = max(len(name) for name, _, _ in COMPARE_RUNS)
-    print(f"{'puzzle':>{puzzle_width}}  {'category':<{category_width}}  {'solver version':<{name_width}}  "
-          f"{'turns':>5}  {'mistakes':>8}  sec/turn")
+    widths = _many_widths(chosen)
+    _print_many_header(widths)
     silent_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False, "silent": True})
     per_config: dict[str, list[dict]] = {name: [] for name, _, _ in COMPARE_RUNS}
+    n = len(chosen)
     for k, puzzle in enumerate(chosen, 1):
         for name, fill_on, judge_on in COMPARE_RUNS:
             config.FILL_SLOTS = fill_on
@@ -245,9 +292,76 @@ def _compare_many(chosen, solver, puzzles, args, judge, vocab) -> list[tuple[str
             result = play_one(puzzle, solver, puzzles, silent_args,
                               judge if judge_on else None, vocab if fill_on else None, label)
             per_config[name].append(result)
-            print(f"{k:>{puzzle_width}}  {puzzle.clue.category:<{category_width}}  {name:<{name_width}}  "
-                  f"{result['turns']:>5}  {result['mistakes']:>8}  {result['seconds_per_turn']:>8.1f}")
+            print(_format_many_row(puzzle, name, result, widths))
     return [(name, per_config[name]) for name, _, _ in COMPARE_RUNS]
+
+
+def _compare_worker(name: str, fill_on: bool, judge_on: bool, chosen, puzzles, args,
+                    capture_transcript: bool) -> tuple[str, list[dict], str]:
+    """``--compare --parallel``: runs in its own process. Loads a private model, judge and fill
+    vocabulary (``compare_runs``: none of ``LLMSolver``'s caches are safe to share across
+    processes or threads), plays every puzzle in ``chosen`` under this one configuration, and
+    returns ``(name, stats per puzzle, captured output)``.
+
+    The output is captured rather than printed directly, so four processes' lines can't
+    interleave into garbage -- the caller prints each worker's block once it's back, in
+    ``COMPARE_RUNS`` order. Only ``_compare_parallel``'s single-puzzle case passes
+    ``capture_transcript=True``; the many-puzzle table is built from the returned stats instead,
+    so there's nothing to capture and this plays silently.
+    """
+    import contextlib
+    import io
+    import os
+
+    os.environ["WOF_NO_SPINNER"] = "1"  # four spinners fighting over one terminal line is unreadable
+    config.FILL_SLOTS = fill_on
+    solver = config.load_model(verbose=False, quiet=True)
+    judge = config.make_judge(quiet=True) if judge_on else None
+    vocab = config.fill_vocab(puzzles.examples) if fill_on else None
+    run_args = argparse.Namespace(**{**vars(args), "verbose": False,
+                                     "quiet": not capture_transcript,
+                                     "silent": not capture_transcript})
+
+    results = []
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf) if capture_transcript else contextlib.nullcontext():
+        for puzzle in chosen:
+            results.append(play_one(puzzle, solver, puzzles, run_args, judge, vocab))
+    return name, results, buf.getvalue()
+
+
+def _compare_parallel(chosen, puzzles, args) -> list[tuple[str, list[dict]]]:
+    """``--compare --parallel``: one worker process per row of ``COMPARE_RUNS`` (``_compare_worker``),
+    each loading its own model, judge and fill vocabulary. Costs ~4x the model's memory and ~4x
+    the load time, paid once, up front, in exchange for the 4 configurations' turns running at the
+    same time instead of one after another.
+    """
+    import multiprocessing as mp
+
+    print(f"note: --parallel loads {len(COMPARE_RUNS)} separate copies of the model, one per "
+          f"worker -- about {len(COMPARE_RUNS)}x the memory and load time, up front.\n")
+    capture_transcript = len(chosen) == 1
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=len(COMPARE_RUNS)) as pool:
+        pending = [pool.apply_async(_compare_worker,
+                                    (name, fill_on, judge_on, chosen, puzzles, args, capture_transcript))
+                  for name, fill_on, judge_on in COMPARE_RUNS]
+        collected = {name: (results, text) for name, results, text in (f.get() for f in pending)}
+
+    if capture_transcript:
+        for i, (name, _, _) in enumerate(COMPARE_RUNS):
+            if i:
+                print()
+            print(f"{name}:")
+            print(collected[name][1], end="")
+        return [(name, collected[name][0]) for name, _, _ in COMPARE_RUNS]
+
+    widths = _many_widths(chosen)
+    _print_many_header(widths)
+    for i, puzzle in enumerate(chosen):
+        for name, _, _ in COMPARE_RUNS:
+            print(_format_many_row(puzzle, name, collected[name][0][i], widths))
+    return [(name, collected[name][0]) for name, _, _ in COMPARE_RUNS]
 
 
 def main(argv=None) -> None:
@@ -273,6 +387,9 @@ def main(argv=None) -> None:
                     help="play the puzzle(s) 4 times -- no fill or judge, fill only, judge only, "
                          "fill and judge -- and print a table of turns, mistakes and seconds/turn "
                          "for each")
+    ap.add_argument("--parallel", action="store_true",
+                    help="with --compare, run the 4 configurations as separate processes, each "
+                         "with its own model -- faster, but ~4x the memory and load time")
     ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
     ap.add_argument("--verbose", action="store_true",
                     help="every answer and letter probability behind each turn, timed")
@@ -281,6 +398,8 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     if args.compare and (args.no_judge or args.no_fill):
         ap.error("--compare already runs every combination of fill and judge; drop --no-judge/--no-fill")
+    if args.parallel and not args.compare:
+        ap.error("--parallel only means something with --compare")
     if args.verbose:
         config.TIMING = True
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
@@ -308,10 +427,10 @@ def main(argv=None) -> None:
     else:
         chosen = [puzzles.get(args.puzzle if args.puzzle is not None else "random", seed=args.seed)]
 
-    solver = config.load_model(verbose=args.verbose)  # spins while it loads, says what and where
     if args.compare:
-        compare_runs(chosen, solver, puzzles, args)
+        compare_runs(chosen, puzzles, args)  # loads its own model(s): one, or one per --parallel worker
         return
+    solver = config.load_model(verbose=args.verbose)  # spins while it loads, says what and where
     judge = config.make_judge()
     vocab = None
     if config.FILL_SLOTS:
