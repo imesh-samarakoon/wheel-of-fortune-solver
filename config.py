@@ -231,7 +231,7 @@ JUDGE_REAL_RATE = None
 #
 # Off by default: it is for working on speed, not for watching a puzzle being solved. On, every turn
 # also says how long it and its slower steps took, and each game ends with the full breakdown.
-# `play.py --timing` turns it on for one run, `--no-timing` off again.
+# `play.py --verbose` turns it on for one run (along with the rest of its detailed output).
 TIMING = False
 
 # How many levels of the step tree to print. None = all of them; 2 is the overview (per turn, then

@@ -64,11 +64,20 @@ def one_puzzle(monkeypatch):
 
 
 def args(**over):
-    return argparse.Namespace(**{"called": "", "quiet": False, "score_truth": True, **over})
+    return argparse.Namespace(**{"called": "", "quiet": False, "verbose": False,
+                                 "score_truth": True, **over})
 
 
-def test_a_game_prints_its_turns_and_its_summary(one_puzzle, capsys):
+def test_a_game_prints_one_minimal_line_per_turn_by_default(one_puzzle, capsys):
     play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
+    out = capsys.readouterr().out
+    assert "── TURN 1 " not in out and "GAME SUMMARY" not in out  # that's --verbose's job
+    assert "turn  1" in out and "mistakes:" in out and "SMALL TALK" in out
+    assert "\r" not in out  # not a terminal, so no spinner was drawn into the output
+
+
+def test_a_verbose_game_prints_its_turns_and_its_summary(one_puzzle, capsys):
+    play.play_one(one_puzzle, Stub(), config.puzzles(), args(verbose=True), judge=None, vocab=None)
     out = capsys.readouterr().out
     assert "── TURN 1 " in out and "GAME SUMMARY" in out and "SMALL TALK" in out
     assert "\r" not in out  # not a terminal, so no spinner was drawn into the output

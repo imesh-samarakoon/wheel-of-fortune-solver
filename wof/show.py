@@ -347,6 +347,26 @@ def _row(name: str, p: float, width: int, note: str = "") -> str:
 UNKNOWN_ANSWER = "(none of these)"  # the judge's "the answer is none of the candidates" share
 
 
+def print_turn_minimal(turn, mistakes: int) -> None:
+    """One short line per turn: board, letters called so far, mistakes so far, and the decision.
+
+    The default ``play.py`` output: everything ``print_turn`` shows in detail, trimmed to what's
+    needed to follow a game without ``--verbose``. ``mistakes`` is the running count through this
+    turn (a missed letter call or a wrong guess), kept by the caller across turns.
+    """
+    b = turn.board
+    called = " ".join(sorted(b.called)) or "-"
+    if turn.guess:
+        decision = f"guesses {turn.guess}" + (" -- RIGHT, wins" if turn.guess_correct else " -- WRONG, ruled out")
+    elif turn.called:
+        decision = f"calls {turn.called}" + (f" -- found {turn.count}x" if turn.hit else " -- not in puzzle")
+    elif b.solved:
+        decision = "board solved"
+    else:
+        decision = "no letter left to call"
+    print(f"turn {turn.number:>2}  {b.template}  called: {called:<20}  mistakes: {mistakes}  {decision}")
+
+
 def print_turn(turn, n_answers: int = 5, n_letters: int = 8, timing: bool = False) -> None:
     """One turn of a game: the board, the solver's top answers, its letter probabilities, the call.
 
