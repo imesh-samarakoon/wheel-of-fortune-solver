@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -263,21 +264,33 @@ def puzzles():
     return load_puzzles(PUZZLES_FILE)
 
 
-def load_model(quiet: bool = False):
+def load_model(quiet: bool = False, verbose: bool = True):
     """The language model, loaded once. Downloads it on the first run (see docs/setup.md).
 
-    Spins while it loads (``wof.term``) and leaves one line behind saying what was loaded and where
-    it runs. ``quiet=True`` for a caller that prints its own progress.
+    Spins while it loads (``wof.term``) and, by default, leaves one line behind saying what was
+    loaded, where it runs, and how many of its tokens can end up in an answer. ``verbose=False``
+    (``play.py``'s default) trims that to just the model and device, with no line left at all once
+    it's done, and hides the libraries' own progress bar and log noise in favor of the one number
+    that matters before the wait: the total size of the weights being read, in GB. ``quiet=True``
+    is for a caller that prints its own progress instead (overrides ``verbose``).
     """
     from wof import term
     from wof.search import LLMSolver
 
-    with term.step(f"loading {MODEL}", quiet=quiet) as s:
-        solver = LLMSolver(MODEL, device=DEVICE)
+    if verbose:
+        with term.step(f"loading {MODEL}", quiet=quiet) as s:
+            solver = LLMSolver(MODEL, device=DEVICE)
+            solver.prompt_cache = PROMPT_CACHE
+            s.label = f"{solver.model_name} on {solver.device}"
+            s.ok(f"{len(solver.token_text):,} of its tokens can appear inside an answer, "
+                 f"{len(solver.end_ids)} can end one")
+        return solver
+
+    size = _downloaded_size_gb(MODEL)
+    label = f"loading {MODEL}" + (f"  ({size:.1f} GB)" if size else "")
+    with term.spinner(label) if not quiet else nullcontext():
+        solver = LLMSolver(MODEL, device=DEVICE, quiet=True)
         solver.prompt_cache = PROMPT_CACHE
-        s.label = f"{solver.model_name} on {solver.device}"
-        s.ok(f"{len(solver.token_text):,} of its tokens can appear inside an answer, "
-             f"{len(solver.end_ids)} can end one")
     return solver
 
 
@@ -462,6 +475,19 @@ def _size_hint(model: str = "") -> str:
     """``~3 GB`` from a name like ``Qwen/Qwen2.5-1.5B``: roughly two bytes a parameter."""
     found = re.search(r"(\d+(?:\.\d+)?)[bB]\b", (model or MODEL).split("/")[-1])
     return f"~{2 * float(found.group(1)):.0f} GB" if found else "~1-15 GB"
+
+
+def _downloaded_size_gb(model: str = "") -> float | None:
+    """How many GB of weight files are already on disk for this model, or ``None`` if it isn't."""
+    cached = _cached_model(model)
+    if cached is None:
+        return None
+    snapshots = sorted(cached.glob("snapshots/*"))
+    if not snapshots:
+        return None
+    total = sum(f.stat().st_size for f in snapshots[-1].rglob("*")
+               if f.is_file() and f.suffix in (".safetensors", ".bin"))
+    return total / 1e9 if total else None
 
 
 def install_packages() -> bool:

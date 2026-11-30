@@ -76,6 +76,12 @@ def test_a_game_prints_one_minimal_line_per_turn_by_default(one_puzzle, capsys):
     assert "\r" not in out  # not a terminal, so no spinner was drawn into the output
 
 
+def test_a_game_ends_with_one_summary_line_by_default(one_puzzle, capsys):
+    play.play_one(one_puzzle, Stub(), config.puzzles(), args(), judge=None, vocab=None)
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    assert last.startswith("Solved in 2 turns, with 0 mistakes. Took ") and last.endswith("s per turn")
+
+
 def test_a_verbose_game_prints_its_turns_and_its_summary(one_puzzle, capsys):
     play.play_one(one_puzzle, Stub(), config.puzzles(), args(verbose=True), judge=None, vocab=None)
     out = capsys.readouterr().out

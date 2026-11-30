@@ -355,3 +355,57 @@ def test_load_model_spins_and_leaves_one_line_saying_what_it_loaded(monkeypatch,
                                        "inside an answer, 2 can end one\n")
     config.load_model(quiet=True)
     assert capsys.readouterr().out == ""  # quiet is quiet: not even the result line
+
+
+def test_load_model_minimal_leaves_no_line_and_passes_quiet_to_the_solver(monkeypatch, capsys):
+    """``verbose=False`` (``play.py``'s default): no result line, and the solver loads quietly."""
+    from wof import search, term
+
+    class StubLLM:
+        model_name = "stub/model"
+        device = "cpu"
+
+        def __init__(self, model, device=None, quiet=False):
+            self.model, self.asked_device, self.quiet = model, device, quiet
+
+    labels = []
+
+    class RecordingSpinner:
+        def __init__(self, label="", **kwargs):
+            labels.append(label)
+
+        def start(self):
+            return self
+
+        def stop(self, final=None):
+            return 0.0
+
+    monkeypatch.setattr(search, "LLMSolver", StubLLM)
+    monkeypatch.setattr(term, "Spinner", RecordingSpinner)
+    monkeypatch.setattr(config, "_downloaded_size_gb", lambda model="": 3.14)
+    solver = config.load_model(verbose=False)
+    assert (solver.model, solver.asked_device, solver.quiet) == (config.MODEL, config.DEVICE, True)
+    assert solver.prompt_cache == config.PROMPT_CACHE
+    assert labels == [f"loading {config.MODEL}  (3.1 GB)"]
+    assert capsys.readouterr().out == ""  # the line it used to leave is --verbose's job now
+
+    labels.clear()
+    config.load_model(quiet=True, verbose=False)
+    assert labels == []  # quiet overrides verbose: no spinner either
+    assert capsys.readouterr().out == ""
+
+
+def test_quiet_loading_silences_the_noisy_logger_and_restores_it():
+    """``_quiet_loading``: the torch warning macOS leaves on every load, hidden while it matters."""
+    import logging
+
+    from wof.search import _quiet_loading
+
+    logger = logging.getLogger("torch.distributed.elastic.multiprocessing.redirects")
+    logger.setLevel(logging.WARNING)
+    try:
+        with _quiet_loading():
+            assert logger.level == logging.ERROR
+        assert logger.level == logging.WARNING
+    finally:
+        logger.setLevel(logging.NOTSET)

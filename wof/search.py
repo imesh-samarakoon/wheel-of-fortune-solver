@@ -41,6 +41,7 @@ import copy
 import math
 import re
 from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 import random
@@ -509,10 +510,42 @@ def share_prompt_cache(cache) -> bool:
 
 # --- the model -----------------------------------------------------------------------------------
 
+@contextmanager
+def _quiet_loading():
+    """Hide the libraries' own progress bar and log noise while the weights load.
+
+    transformers prints a tqdm bar over the state dict's keys, and on macOS torch's distributed
+    redirects module logs a NOTE no one asked for; both just clutter whatever line we're showing
+    of our own (``config.load_model``), so they're silenced for the one call that triggers them.
+    """
+    import logging
+
+    noisy = logging.getLogger("torch.distributed.elastic.multiprocessing.redirects")
+    was_level = noisy.level
+    noisy.setLevel(logging.ERROR)
+    hf_logging = None
+    try:
+        from transformers.utils import logging as hf_logging
+    except ImportError:
+        pass
+    was_verbosity = hf_logging.get_verbosity() if hf_logging else None
+    if hf_logging:
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+    try:
+        yield
+    finally:
+        noisy.setLevel(was_level)
+        if hf_logging:
+            hf_logging.set_verbosity(was_verbosity)
+            hf_logging.enable_progress_bar()
+
+
 class LLMSolver:
     """An open-weight causal LM plus everything needed to search it under a board constraint."""
 
-    def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None, dtype=None):
+    def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None, dtype=None,
+                 quiet: bool = False):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -524,7 +557,7 @@ class LLMSolver:
         self.model_name, self.device = model_name, device
         with timing.span("load tokenizer"):
             self.tok = AutoTokenizer.from_pretrained(model_name)
-        with timing.span("load weights"):
+        with timing.span("load weights"), _quiet_loading() if quiet else nullcontext():
             self.model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device).eval()
         with timing.span("read vocabulary"):
             self._load_vocab()

@@ -130,11 +130,11 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
             show.print_timing(since=since, label=puzzle.answer, depth=config.TIMING_DEPTH,
                               min_seconds=config.TIMING_MIN_SECONDS)
     else:
-        r = game_summary(game)
-        right = "never" if r["right"] is None else f"after {r['right']} letters"
-        print(f"{label}{puzzle.answer} [{puzzle.clue.category}]  "
-              f"{'solved by guessing' if r['won'] else 'no winning guess'}, {r['misses']} missed, "
-              f"right {right}  ({time.time() - t0:.0f}s)")
+        turns = len(game.turns)
+        status = "Solved" if game_summary(game)["won"] else "Not solved"
+        avg = (time.time() - t0) / turns if turns else 0.0
+        print(f"{label}{status} in {turns} turn{'s' * (turns != 1)}, with {mistakes} "
+              f"mistake{'s' * (mistakes != 1)}. Took {avg:.1f}s per turn")
 
 
 def main(argv=None) -> None:
@@ -189,7 +189,7 @@ def main(argv=None) -> None:
     else:
         chosen = [puzzles.get(args.puzzle if args.puzzle is not None else "random", seed=args.seed)]
 
-    solver = config.load_model()   # spins while it loads, then says what it loaded and where
+    solver = config.load_model(verbose=args.verbose)  # spins while it loads, says what and where
     judge = config.make_judge()
     vocab = None
     if config.FILL_SLOTS:
