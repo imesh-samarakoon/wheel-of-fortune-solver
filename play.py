@@ -130,7 +130,9 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> di
     avg_seconds = elapsed / turns if turns else 0.0
     won = game_summary(game)["won"]
 
-    if args.quiet:
+    if getattr(args, "silent", False):  # a caller (--compare's table) wants the numbers, not a line
+        pass
+    elif args.quiet:
         r = game_summary(game)
         right = "never" if r["right"] is None else f"after {r['right']} letters"
         print(f"  {label}{puzzle.answer:<32} [{puzzle.clue.category}] "
@@ -169,8 +171,10 @@ def compare_runs(chosen, solver, puzzles, args) -> None:
 
     Loads the judge and the fill vocabulary once (whichever rows need them), then flips
     ``config.FILL_SLOTS`` between runs -- ``config.turn_solver`` reads it to decide whether to
-    build the fill pass at all. Each puzzle is played quietly, one line per puzzle per row, so the
-    table at the end is the headline and the per-puzzle lines are there if you want to check one.
+    build the fill pass at all. One puzzle gets the full turn-by-turn transcript under each
+    configuration's own heading (``_compare_single``); several get one growing table instead, a
+    row per puzzle per configuration as each finishes (``_compare_many``) -- a full transcript for
+    each would be most of a screen per puzzle, which doesn't scale.
     """
     from wof import term
 
@@ -182,33 +186,66 @@ def compare_runs(chosen, solver, puzzles, args) -> None:
         vocab = config.fill_vocab(puzzles.examples)
 
     fill_before = config.FILL_SLOTS
-    rows = []
     try:
-        for name, fill_on, judge_on in COMPARE_RUNS:
-            n = len(chosen)
-            print(f"\n{name} ({n} puzzle{'s' * (n != 1)}):\n")
-            config.FILL_SLOTS = fill_on
-            quiet_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False})
-            run_judge = judge if judge_on else None
-            run_vocab = vocab if fill_on else None
-            results = []
-            for k, puzzle in enumerate(chosen, 1):
-                label = f"{k:>3}/{n}  " if n > 1 else ""
-                results.append(play_one(puzzle, solver, puzzles, quiet_args, run_judge, run_vocab, label))
-            rows.append((name, results))
+        if len(chosen) == 1:
+            rows = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
+        else:
+            rows = _compare_many(chosen, solver, puzzles, args, judge, vocab)
     finally:
         config.FILL_SLOTS = fill_before
 
-    width = max(len(name) for name, _ in rows)
-    print(f"\n{'configuration':<{width}}  {'turns':>6}  {'mistakes':>9}  {'sec/turn':>9}  solved")
+    name_width = max(len(name) for name, _ in rows)
+    print(f"\n{'solver version':<{name_width}}  {'turns':>6}  {'mistakes':>9}  {'sec/turn':>9}  solved")
     for name, results in rows:
         n = len(results)
         avg_turns = sum(r["turns"] for r in results) / n
         avg_mistakes = sum(r["mistakes"] for r in results) / n
         avg_seconds = sum(r["seconds_per_turn"] for r in results) / n
         solved = sum(r["won"] for r in results)
-        print(f"{name:<{width}}  {avg_turns:>6.1f}  {avg_mistakes:>9.1f}  {avg_seconds:>9.1f}  {solved}/{n}")
+        print(f"{name:<{name_width}}  {avg_turns:>6.1f}  {avg_mistakes:>9.1f}  {avg_seconds:>9.1f}  "
+              f"{solved}/{n}")
     print()
+
+
+def _compare_single(puzzle, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
+    """One puzzle: the ordinary turn-by-turn transcript under each configuration's own heading."""
+    transcript_args = argparse.Namespace(**{**vars(args), "quiet": False, "verbose": False})
+    rows = []
+    for i, (name, fill_on, judge_on) in enumerate(COMPARE_RUNS):
+        if i:
+            print()
+        print(f"{name}:")
+        config.FILL_SLOTS = fill_on
+        result = play_one(puzzle, solver, puzzles, transcript_args,
+                          judge if judge_on else None, vocab if fill_on else None)
+        rows.append((name, [result]))
+    return rows
+
+
+def _compare_many(chosen, solver, puzzles, args, judge, vocab) -> list[tuple[str, list[dict]]]:
+    """Several puzzles: one table, a row per puzzle per configuration, puzzle ascending, then
+    configuration in ``COMPARE_RUNS`` order -- each row prints as soon as that puzzle finishes
+    that configuration, so the table fills in as the games are played rather than all at once
+    at the end.
+    """
+    n = len(chosen)
+    puzzle_width = len(str(n))
+    category_width = max(len(p.clue.category) for p in chosen)
+    name_width = max(len(name) for name, _, _ in COMPARE_RUNS)
+    print(f"{'puzzle':>{puzzle_width}}  {'category':<{category_width}}  {'solver version':<{name_width}}  "
+          f"{'turns':>5}  {'mistakes':>8}  sec/turn")
+    silent_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False, "silent": True})
+    per_config: dict[str, list[dict]] = {name: [] for name, _, _ in COMPARE_RUNS}
+    for k, puzzle in enumerate(chosen, 1):
+        for name, fill_on, judge_on in COMPARE_RUNS:
+            config.FILL_SLOTS = fill_on
+            label = f"{k:>3}/{n}  "
+            result = play_one(puzzle, solver, puzzles, silent_args,
+                              judge if judge_on else None, vocab if fill_on else None, label)
+            per_config[name].append(result)
+            print(f"{k:>{puzzle_width}}  {puzzle.clue.category:<{category_width}}  {name:<{name_width}}  "
+                  f"{result['turns']:>5}  {result['mistakes']:>8}  {result['seconds_per_turn']:>8.1f}")
+    return [(name, per_config[name]) for name, _, _ in COMPARE_RUNS]
 
 
 def main(argv=None) -> None:
