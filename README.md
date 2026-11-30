@@ -56,7 +56,7 @@ cd wheel-of-fortune-solver
 python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt                        # pulls in PyTorch
 python config.py                                       # prints every setting and what's missing
-python -m pytest -q                                    # 88 tests, no model or network needed
+python -m pytest -q                                    # 99 tests, no model or network needed
 ```
 
 The first solver run downloads the model itself (~3 GB for the 1.5B default) into
@@ -107,6 +107,41 @@ On an ordinary CPU a short puzzle takes about a minute (`BREAK THE ICE`: 62 s, o
 phrase, several minutes. For something quicker, set `MODEL = "Qwen/Qwen2.5-0.5B"` in `config.py` —
 three times faster, and wrong in more interesting ways.
 
+### Where the seconds go
+
+On the show a contestant calls a letter in about **3-5 seconds**, so every step of every turn is
+timed (`wof/timing.py`) and each game ends with the breakdown: a line per turn, then every step of
+every turn added up, with the model's own forward passes separated from the Python around them.
+
+```
+── TIMING   BREAK THE ICE   2 turns, 54.0s in all ──────────────────────────────
+  27.0s a turn on average, slowest 41.9s, fastest 12.1s.  A contestant on the show calls a letter in about 3-5s.
+  the model itself ran 52.4s of that (97%), in 46 forward passes of 1,623 rows (1138ms a pass); the other 1.62s is everything around them.
+
+  per turn   (its steps, biggest first, while they are worth 2% of the turn)
+  turn 0   _____ ___ ___     12.1s   beam search 10.4s · score the true answer 1.73s
+  turn 1   __E__ __E __E     41.9s   fill a word 29.3s · beam search 10.7s · score the true answer 1.92s
+
+  every step, all 2 turns added up
+  step                                 calls     total      self  share      each   counted
+  turn                                     2     54.0s     0.00s   100%     27.0s
+    fill a word                            2     29.3s     0.01s    54%     14.6s
+      score the answers                    1     29.2s     0.08s    54%     29.2s
+        forward                           13     26.3s     26.3s    49%     2.02s   13 passes, 386 rows, 1,866 tokens
+        the prompt through the model       1     2.27s     0.01s     4%     2.27s   241 prompt_tokens
+    beam search                            2     21.0s     0.02s    39%     10.5s   128 answers
+      the beams through the model         28     16.8s     0.04s    31%     0.60s   1,232 beams
+      the prompt through the model         2     4.01s     0.00s     7%     2.00s   474 prompt_tokens
+    score the true answer                  2     3.64s     0.00s     7%     1.82s
+    ...
+```
+
+`self` is the time a step spent on its own rather than in the steps below it, so the Python around
+the model is never hidden inside it. [`docs/how-it-works.md`](docs/how-it-works.md#9-where-the-seconds-go)
+reads the numbers above. `config.TIMING = False` (or `play.py --no-timing`) turns it off, `TIMING_DEPTH`
+and `TIMING_MIN_SECONDS` shorten the report, and `game.turns[i].info["timing"]` is one turn's own
+tree if you want the numbers rather than the printout.
+
 ## Reading the code
 
 **Start with [`explore.py`](explore.py)** — one puzzle, every stage printed with real numbers. Run
@@ -134,10 +169,11 @@ wof/
   judge.py           a second model's opinion: real English, or board-fitting junk?
   adjust.py          how much of the model's probability the search actually found
   puzzles.py         the puzzle file and the prompt examples
+  timing.py          a stopwatch on every step: where a turn's seconds go
   show.py            every printout
 data/puzzles.json    101 puzzles to play + 208 kept aside as prompt examples
 data/words.txt       43,653 common English words, for filling a single open board word
-tests/               88 tests, no model needed
+tests/               99 tests, no model needed
 ```
 
 ## Caveats

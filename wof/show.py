@@ -458,3 +458,81 @@ def print_letter_history(game, letters: str | None = None) -> None:
             else:
                 cells.append(f"{_pct(t.presence.get(c, 0.0)):>6}")
         print(f"  {c:<6}  {'yes' if c in truth_letters else ' - ':>8}  " + "".join(cells))
+
+
+# --- where the seconds went (wof.timing) ----------------------------------------------------------
+
+def _secs(seconds: float, width: int = 0) -> str:
+    text = f"{seconds:.2f}s" if seconds < 10 else f"{seconds:.1f}s" if seconds < 1000 else f"{seconds:.0f}s"
+    return f"{text:>{width}}" if width else text
+
+
+def _units(span) -> str:
+    """A step's counters as text: ``212 passes, 1,840 rows``."""
+    return ", ".join(f"{v:,.0f} {k}" if v == int(v) else f"{v:,.1f} {k}" for k, v in span.units.items())
+
+
+def timing_table(span, depth: int | None = None, min_seconds: float = 0.0,
+                 total: float | None = None) -> list[str]:
+    """One line per step of a span tree: calls, total, its own share, and what it counted."""
+    rows = [(d, s) for d, s in span.rows(depth) if s.total >= min_seconds]
+    total = span.total if total is None else total
+    width = max((2 * d + len(s.name) for d, s in rows), default=4)
+    out = [f"  {'step':<{width}}  {'calls':>6}  {'total':>8}  {'self':>8}  {'share':>5}  {'each':>8}   counted"]
+    for d, s in rows:
+        share = f"{s.total / total:.0%}" if total > 0 else "-"
+        out.append(f"  {'  ' * d + s.name:<{width}}  {s.calls:>6}  {_secs(s.total, 8)}  "
+                   f"{_secs(s.self_seconds, 8)}  {share:>5}  "
+                   f"{_secs(s.total / s.calls, 8) if s.calls else '':>8}   {_units(s)}")
+    return out
+
+
+def print_timing(timer=None, *, since: int = 0, depth: int | None = None, label: str = "",
+                 min_seconds: float = 0.0, setup: bool = True) -> None:
+    """Where the seconds went: a line per turn, then every step of every turn added up.
+
+    ``since``: ignore the laps before this one (``len(timer.laps)`` taken before a game started, so
+    a batch can report one puzzle at a time). ``depth``: how many levels of the step tree to print
+    (``None`` = all). ``min_seconds``: leave out steps faster than this. ``setup``: also print the
+    one-off steps timed outside any turn (loading the model, reading the puzzles).
+    """
+    from . import timing
+
+    timer = timer or timing.TIMER
+    laps = timer.turns(since)
+    if not laps:
+        print("\nnothing was timed: switch timing on with TIMING = True in config.py "
+              "(or wof.timing.enable()).")
+        return
+    total = sum(lap.total for lap in laps)
+    _rule(f"TIMING   {label + '   ' if label else ''}{len(laps)} turn{'s' * (len(laps) != 1)}, "
+          f"{_secs(total)} in all")
+    per_turn = sorted(lap.total for lap in laps)
+    whole = timing.merge(laps, "turn")
+    model = whole.everywhere("forward")
+    print(f"  {_secs(total / len(laps))} a turn on average, slowest {_secs(per_turn[-1])}, "
+          f"fastest {_secs(per_turn[0])}.  A contestant on the show calls a letter in about 3-5s.")
+    if model.calls:
+        print(f"  the model itself ran {_secs(model.total)} of that ({model.total / total:.0%}), in "
+              f"{model.units.get('passes', 0):,.0f} forward passes of {model.units.get('rows', 0):,.0f} rows "
+              f"({1000 * model.total / model.calls:.0f}ms a pass); the other {_secs(total - model.total)} "
+              f"is everything around them.")
+
+    print("\n  per turn   (its steps, biggest first, while they are worth 2% of the turn)")
+    width = max(len(lap.note) for lap in laps)
+    for lap in laps:
+        steps = sorted(lap.children.values(), key=lambda s: -s.total)
+        worth = " · ".join(f"{s.name} {_secs(s.total)}" for s in steps[:8]
+                           if s.total >= 0.02 * lap.total)
+        print(f"  {lap.name:<8} {lap.note:<{width}}  {_secs(lap.total, 8)}   {worth}")
+
+    print(f"\n  every step, all {len(laps)} turn{'s' * (len(laps) != 1)} added up"
+          + (f" (steps under {min_seconds:g}s left out)" if min_seconds else ""))
+    for line in timing_table(whole, depth, min_seconds):
+        print(line)
+
+    one_off = timer.setup()
+    if setup and one_off is not None and one_off.total > 0:
+        print(f"\n  one-off, before the first turn ({_secs(one_off.total)}; not counted above)")
+        for line in timing_table(one_off, depth, min_seconds):
+            print(line)

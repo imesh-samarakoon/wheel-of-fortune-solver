@@ -196,7 +196,56 @@ likely. A wrong guess is ruled out of every later posterior and costs the turn; 
 changed, so the next turn reuses the same posterior minus that answer rather than re-running the
 model.
 
-## 9. What this is not
+## 9. Where the seconds go
+
+A contestant on the show calls a letter in about **3-5 seconds**. The solver takes a lot longer, and
+"it's the model" is a guess until something measures it, so every step of every turn is timed
+(`wof/timing.py`). One **lap** per turn, and inside it a tree of **spans**: each step knows its own
+total, how many times it ran, how much of that was *not* in the steps below it (`self`), and the work
+it did (forward passes, batch rows, answers scored, words tried). Every forward pass in the codebase
+goes through one method, so the model's own time is separable from the Python around it everywhere it
+happens. `show.print_timing` is the report; `turn.info["timing"]` is one turn's own tree.
+
+Below is the baseline it produced, with the defaults (`Qwen/Qwen2.5-1.5B`, float32, 16 beams,
+`EXPAND = 64`, fill on, no judge key, the true answer also scored each turn) on an ordinary 4-core
+cloud CPU with no GPU — a short puzzle and a long phrase:
+
+| | `BREAK THE ICE` | `A WISH COME TRUE` |
+|---|---|---|
+| the whole game | **54.0 s**, 2 turns | **221.3 s**, 7 turns |
+| one turn | 27.0 s | 31.6 s (14.4 to 50.1) |
+| the model's forward passes | 52.4 s — **97%**, 46 passes | 213.6 s — **97%**, 205 passes, ~1.0 s each |
+| everything else (all the Python) | 1.6 s — 3% | 7.7 s — 3% |
+| — fill one word | 29.3 s — 54% | 93.0 s — 42% (1,431 answers scored) |
+| — beam search | 21.0 s — 39% | 86.1 s — 39% (119 position steps) |
+| — carry last turn's answers | — (nothing to carry) | 29.0 s — 13% (15 answers) |
+| — score the true answer | 3.6 s — 7% | 13.1 s — 6% (measurement only) |
+
+Five things the numbers say, not all of them obvious beforehand:
+
+- **It is all model passes.** The pure-Python half of the solver — per-slot and per-letter
+  probabilities, the policy's one-step lookahead, the beam bookkeeping (72,657 candidate beams
+  ranked), 43,653 words matched against a board word — costs 3% of the clock. Optimizing any of it
+  is wasted effort. The only levers are how many forward passes there are, how wide each one is, and
+  what it is spent on.
+- **The prompt is paid for again and again.** `beam_search`, `score_many` and every single `score`
+  all begin by running the whole ~250-token prompt to build a KV cache, and throw that cache away
+  when they return. In the 7-turn game that is 34 of the 205 passes and roughly **64 s, 29% of the
+  game**, re-encoding text that only changes by one board line per turn.
+- **Carrying answers forward is one pass each.** `CARRY = 10` re-scores last turn's best answers
+  with `score`, one answer per pass: 15 answers, 1.9 s each, 13% of that game — while `score_many`,
+  which the fill pass uses, does 300 answers in 13 passes by batching them after one prompt.
+- **The fill pass is the most expensive thing in a turn, and it earns it.** 42% of the clock, and it
+  is what finds `A WISH COME TRUE` at all (section 6). `FILL_MAX_WORDS` is the dial with the most
+  seconds behind it, but turning it down is a search-quality decision, not a free win.
+- **Beam search is latency-bound, not throughput-bound.** 119 sequential passes of ~42 rows, 0.58 s
+  each; the board's length sets the number of steps and nothing batches across them. A *wider*
+  search costs far less than a *longer* board.
+
+This section is a measurement, not a plan. Nothing has been optimized yet, and the point of writing
+the numbers down is that the next change can be checked against them.
+
+## 10. What this is not
 
 - **Not a measurement of how good the model is at the real show.** The bundled puzzles are
   hand-written in the show's style (see `data/puzzles.json`), and any model trained on the web has

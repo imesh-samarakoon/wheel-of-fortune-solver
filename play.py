@@ -8,6 +8,7 @@
     python play.py --answer "A WISH COME TRUE" --category PHRASE
     python play.py --called RSTLNE          start from a board that already shows R S T L N E
     python play.py --batch 10               play ten puzzles and print one row each
+    python play.py --no-timing              skip the "where the seconds went" report
 
 Each turn the solver re-runs the model on the current board, prints what it believes, and either
 calls a letter or solves. Settings (model, search width, which letter policy, whether the answer
@@ -60,9 +61,10 @@ def ask_for_puzzle():
 
 
 def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> None:
-    from wof import show
+    from wof import show, timing
     from wof.calling import play_letters
 
+    since = len(timing.TIMER.laps)  # this puzzle's turns start here, so its report covers only them
     board = puzzle.board(args.called)
     if not args.quiet:
         show.print_puzzle(puzzle, board, reveal_answer=True)
@@ -87,6 +89,9 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> No
             print(f"\nanswer judge: {s.questions} question(s) asked, {s.cache_hits} answered from the "
                   f"cache, {s.requests} request(s), {s.seconds:.1f}s waiting")
         print(f"\ntotal {time.time() - t0:.0f}s")
+        if config.TIMING:
+            show.print_timing(since=since, label=puzzle.answer, depth=config.TIMING_DEPTH,
+                              min_seconds=config.TIMING_MIN_SECONDS)
 
 
 def main(argv=None) -> None:
@@ -109,9 +114,14 @@ def main(argv=None) -> None:
     ap.add_argument("--no-judge", action="store_true", help="play without the answer judge")
     ap.add_argument("--no-fill", action="store_true", help="skip the fill-one-word pass (faster)")
     ap.add_argument("--quiet", action="store_true", help="one line per game instead of every turn")
+    ap.add_argument("--no-timing", dest="timing", action="store_false",
+                    help="don't time every step or print the timing report (config.TIMING)")
     ap.add_argument("--no-score-truth", dest="score_truth", action="store_false",
                     help="don't also score the true answer each turn (it never changes a call)")
     args = ap.parse_args(argv)
+    if not args.timing:
+        config.TIMING = False
+    config.start_timing()  # before anything else, so loading the model and the puzzles are timed too
 
     puzzles = config.puzzles()
     if args.list:
@@ -146,6 +156,11 @@ def main(argv=None) -> None:
     for k, puzzle in enumerate(chosen, 1):
         label = f"{k:>3}/{len(chosen)}  " if len(chosen) > 1 else ""
         play_one(puzzle, solver, puzzles, args, judge, vocab, label)
+    if config.TIMING and args.quiet:  # one report over every turn of every puzzle played
+        from wof import show
+
+        show.print_timing(label=f"{len(chosen)} puzzle{'s' * (len(chosen) != 1)}",
+                          depth=config.TIMING_DEPTH, min_seconds=config.TIMING_MIN_SECONDS)
 
 
 if __name__ == "__main__":

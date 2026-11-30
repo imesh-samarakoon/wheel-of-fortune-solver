@@ -30,8 +30,9 @@
 
 # %% Setup — imports and the puzzle set (nothing to tune)
 import config
-from wof import show
+from wof import show, timing
 
+config.start_timing()   # a stopwatch on every step (config.TIMING); see the last cell
 puzzles = config.puzzles()
 print(f"{len(puzzles.play)} puzzles to play, {len(puzzles.examples)} in the example pool")
 print("categories:", ", ".join(f"{c} ({n})" for c, n in puzzles.categories().items()))
@@ -169,6 +170,7 @@ from wof.calling import play_letters
 
 judge = config.make_judge()
 look = config.turn_solver(solver, puzzle, examples, judge=judge, vocab=vocab, truth=truth)
+first_lap = len(timing.TIMER.laps)   # the game's turns start here (the cells above are timed too)
 game = play_letters(puzzle.answer, look, start=board, on_turn=show.print_turn, **config.play_kwargs())
 
 # %% ... the whole game in one table
@@ -181,3 +183,16 @@ show.print_letter_history(game)
 TURN = game.right_from() or 0
 
 show.print_turn(game.turns[TURN], n_answers=10, n_letters=26)
+
+# %% STEP 10: WHERE THE SECONDS WENT
+# A contestant on the show calls a letter in about 3-5 seconds. Every step above was timed
+# (`wof/timing.py`), so this is the whole game broken down: a line per turn, then every step of
+# every turn added up — how much of it was the model's own forward passes (`forward`) and how much
+# was the Python around them, and how many passes it took to get there. Read `self` as "time this
+# step spent on its own, not in the steps below it".
+#
+# Settings: config.TIMING (off = nothing is measured), TIMING_DEPTH (levels printed),
+# TIMING_MIN_SECONDS. `game.turns[i].info["timing"]` is one turn's own tree, if you want to dig.
+DEPTH = config.TIMING_DEPTH   # None = every level
+
+show.print_timing(since=first_lap, label=puzzle.answer, depth=DEPTH, setup=False)

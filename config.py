@@ -189,10 +189,41 @@ JUDGE_PRIOR_UNKNOWN = 0.1
 # re-measure with wof.judge.calibrate_real_rate after changing the model or a question's wording.
 JUDGE_REAL_RATE = None
 
+# =====================================================================================
+# 6. TIMING
+# =====================================================================================
+# Put a stopwatch on every step of every turn (wof/timing.py) and print the report at the end of a
+# game: how long a turn took, and where those seconds went — building the prompt, the beam search
+# (and inside it, the model's own forward passes against the Python around them), re-scoring the
+# answers carried from last turn, the fill-one-word pass, the judge's wait on the network, the
+# letter arithmetic, choosing a letter.
+#
+# The number to beat is the show's: a contestant calls a letter in about 3-5 seconds. Nothing can
+# be optimized before it is measured, and "it must be the model" is a guess until the report says
+# so. Timing costs about a microsecond per step, i.e. nothing it could distort.
+TIMING = True
+
+# How many levels of the step tree to print. None = all of them; 2 is the overview (per turn, then
+# the big steps); 3 adds what each of those is made of.
+TIMING_DEPTH = None
+
+# Leave steps faster than this out of the report. 0 = print every one, however small.
+TIMING_MIN_SECONDS = 0.0
+
 
 # =====================================================================================
 # HELPERS — the two scripts build everything through these, so nothing is configured twice
 # =====================================================================================
+
+def start_timing(on: bool | None = None):
+    """Switch the step stopwatch on or off per ``TIMING`` (``wof.timing``); returns the timer.
+
+    Call it before anything else, so loading the model and reading the puzzles are measured too.
+    """
+    from wof import timing
+
+    return timing.enable(TIMING if on is None else on)
+
 
 def puzzles():
     """The bundled puzzle set (``wof.puzzles.Puzzles``): ``.play`` and ``.examples``."""
@@ -338,7 +369,8 @@ def status() -> None:
                  "FILL_MIN_CONFIDENCE",
                  "SOLVE_AT", "SOLVE_MIN_TOP",
                  "SOLVE_SIGNAL", "GAME_SAMPLES", "USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT",
-                 "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE"):
+                 "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE", "TIMING", "TIMING_DEPTH",
+                 "TIMING_MIN_SECONDS"):
         value = globals()[name]
         print(f"  {name:<22} " + (str(value) if isinstance(value, Path) else repr(value)))
     print("\nedit config.py to change any of these, then:  python play.py   (or open explore.py)\n")

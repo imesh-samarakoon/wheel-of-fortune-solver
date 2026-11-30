@@ -86,6 +86,11 @@ Measured on an ordinary cloud CPU, no GPU, default settings:
 A long phrase takes several minutes, because it needs more turns and each turn's search is over a
 longer board. A GPU is several times faster.
 
+Those are whole-game numbers. For where a particular game's seconds actually went — per turn, and
+per step inside the turn — every run prints the timing report at the end (`config.TIMING`, see
+[`how-it-works.md`](how-it-works.md#9-where-the-seconds-go)); on this hardware 97% of a turn is the
+model's own forward passes.
+
 If a game feels too slow, in order of effect:
 
 ```python

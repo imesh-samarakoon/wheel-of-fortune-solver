@@ -25,6 +25,7 @@ import random
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import timing
 from .board import Board, normalize, unwritable
 
 DATA_FILE = Path(__file__).resolve().parent.parent / "data" / "puzzles.json"
@@ -106,6 +107,7 @@ def _puzzle(row: dict, notes: dict[str, str], i: int, group: str) -> Puzzle:
     )
 
 
+@timing.timed("read the puzzles")
 def load_puzzles(path: str | Path | None = None) -> Puzzles:
     """Read a puzzle file (default ``data/puzzles.json``) into ``Puzzles``.
 
@@ -132,6 +134,7 @@ def load_puzzles(path: str | Path | None = None) -> Puzzles:
     return Puzzles(play=play, examples=examples, note=str(data.get("note", "")))
 
 
+@timing.timed("pick the prompt examples")
 def pick_examples(pool: list[Puzzle], target: Puzzle, n: int = 5, same_category: bool = True,
                   seed: int = 0) -> list[Puzzle]:
     """``n`` solved puzzles from ``pool`` to show the model before ``target`` (few-shot examples).

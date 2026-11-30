@@ -17,6 +17,7 @@ Modules, roughly in the order the solver uses them:
     calling.py     play a whole puzzle, one letter at a time, re-running the model on each new board
     adjust.py      how much of the model's probability the search actually found, and scoring
     puzzles.py     the bundled puzzles and the separate pool used as prompt examples
+    timing.py      a stopwatch on every step above: where a turn's seconds actually go
     show.py        the printouts every step of the way
 
 Start with ``explore.py`` (a walkthrough of one puzzle, step by step) or ``play.py`` (play a
