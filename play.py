@@ -308,12 +308,20 @@ def _compare_worker(name: str, fill_on: bool, judge_on: bool, chosen, puzzles, a
     ``COMPARE_RUNS`` order. Only ``_compare_parallel``'s single-puzzle case passes
     ``capture_transcript=True``; the many-puzzle table is built from the returned stats instead,
     so there's nothing to capture and this plays silently.
+
+    PyTorch defaults to using every CPU core for its own math, so ``len(COMPARE_RUNS)`` processes
+    doing that at once oversubscribes the machine by that factor -- capped here to roughly an even
+    share of the cores instead, which is the main thing standing between this and a locked-up
+    laptop (the other being how much RAM 4 copies of the model need, which this can't fix).
     """
     import contextlib
     import io
     import os
 
+    import torch
+
     os.environ["WOF_NO_SPINNER"] = "1"  # four spinners fighting over one terminal line is unreadable
+    torch.set_num_threads(max(1, (os.cpu_count() or 4) // len(COMPARE_RUNS)))
     config.FILL_SLOTS = fill_on
     solver = config.load_model(verbose=False, quiet=True)
     judge = config.make_judge(quiet=True) if judge_on else None
