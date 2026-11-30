@@ -31,6 +31,12 @@ often did the letters it called actually turn up.
 The loop itself knows nothing about models: anything that maps a ``Board`` to an
 ``AnswerPosterior`` works (tests use a fixed list of candidates). It may also return
 ``(posterior, info)``, where ``info`` is a dict stored on the turn (timings, coverage, ...).
+
+**Timing.** Each turn is one lap of ``wof.timing``'s stopwatch, so with timing on every step of a
+turn is measured -- the prompt, the search, the fill pass, the judge's network wait, the letter
+arithmetic, choosing the letter -- and ``turn.info["timing"]`` is that turn's own tree of steps
+(``show.print_timing`` is the report). The point of comparison is the show, where a contestant
+calls a letter in about 3-5 seconds.
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import timing
 from .adjust import hybrid_posterior, letter_scores
 from .board import CONSONANTS, FREQUENCY_ORDER, HIDDEN, LETTERS, VOWELS, Board, normalize
 from .policy import Policy, most_likely
@@ -327,50 +334,61 @@ def play_letters(
     reuse: AnswerPosterior | None = None  # after a wrong guess: same board, so no new model run
     n_called = 0
     while True:
-        if reuse is not None:
-            post, info, reuse = reuse, {"reused": "same board as the last turn, minus the wrong guess"}, None
-        else:
-            post, info = _look(posterior_fn, board)
-            post = without(post, ruled_out)
-        turn = make_turn(len(turns), post, answer, info, top_k)
-        turn.signal = solve_signal_value(turn, solve_signal)
-        turn.letters_before = n_called
-        turn.held_back = (solve_at is not None and bool(turn.top) and turn.signal <= solve_at
-                          and min_top is not None and turn.p_top < min_top and not board.solved)
-        turns.append(turn)
-        if board.solved:
-            stopped = "solved"
-        elif (solve_at is not None and turn.top and turn.signal <= solve_at
-              and (min_top is None or turn.p_top >= min_top)):
-            # Solve instead of calling a letter
-            turn.guess = turn.top_answer
-            turn.guess_correct = turn.guess == answer
+        # One timing lap per turn (``wof.timing``), so the report can say where a turn's seconds went
+        with timing.lap(f"turn {len(turns)}", board.template) as measured:
+            if reuse is not None:
+                post, info, reuse = reuse, {"reused": "same board as the last turn, minus the wrong guess"}, None
+            else:
+                post, info = _look(posterior_fn, board)
+                with timing.span("drop ruled-out answers"):
+                    post = without(post, ruled_out)
+            with timing.span("record the turn"):
+                turn = make_turn(len(turns), post, answer, info, top_k)
+                turn.signal = solve_signal_value(turn, solve_signal)
+                turn.letters_before = n_called
+                turn.held_back = (solve_at is not None and bool(turn.top) and turn.signal <= solve_at
+                                  and min_top is not None and turn.p_top < min_top and not board.solved)
+            if measured.span is not None:  # timing is on: the turn keeps its own span tree
+                turn.info["timing"] = measured.span
+            turns.append(turn)
+            if board.solved:
+                stopped = "solved"
+            elif (solve_at is not None and turn.top and turn.signal <= solve_at
+                  and (min_top is None or turn.p_top >= min_top)):
+                # Solve instead of calling a letter
+                turn.guess = turn.top_answer
+                turn.guess_correct = turn.guess == answer
+                if on_turn:
+                    with timing.span("show the turn"):
+                        on_turn(turn)
+                if turn.guess_correct:
+                    return Game(answer, turns, "guessed")
+                ruled_out.add(turn.guess)
+                reuse = without(post, {turn.guess})
+                continue
+            elif stop_at is not None and turn.p_top >= stop_at:
+                stopped = "confident"
+            elif n_called >= max_letters:
+                stopped = "max letters"
+            else:
+                stopped = ""
+            with timing.span("choose a letter"):
+                letter = None if stopped else choose_letter(post, policy, kind)
+            if letter is None:
+                if on_turn:
+                    with timing.span("show the turn"):
+                        on_turn(turn)
+                return Game(answer, turns, stopped or "no letters left")
+            turn.called = letter
+            turn.p_called = turn.presence.get(letter, 0.0)
+            turn.expected_called = turn.expected_count.get(letter, 0.0)
+            turn.count = sum(answer[i] == letter for i in board.hidden_positions)
+            n_called += 1
             if on_turn:
-                on_turn(turn)
-            if turn.guess_correct:
-                return Game(answer, turns, "guessed")
-            ruled_out.add(turn.guess)
-            reuse = without(post, {turn.guess})
-            continue
-        elif stop_at is not None and turn.p_top >= stop_at:
-            stopped = "confident"
-        elif n_called >= max_letters:
-            stopped = "max letters"
-        else:
-            stopped = ""
-        letter = None if stopped else choose_letter(post, policy, kind)
-        if letter is None:
-            if on_turn:
-                on_turn(turn)
-            return Game(answer, turns, stopped or "no letters left")
-        turn.called = letter
-        turn.p_called = turn.presence.get(letter, 0.0)
-        turn.expected_called = turn.expected_count.get(letter, 0.0)
-        turn.count = sum(answer[i] == letter for i in board.hidden_positions)
-        n_called += 1
-        if on_turn:
-            on_turn(turn)
-        board = board.reveal(letter, answer)
+                with timing.span("show the turn"):
+                    on_turn(turn)
+            with timing.span("reveal the letter"):
+                board = board.reveal(letter, answer)
 
 
 # --- the LLM as a posterior function ---------------------------------------------------------------
@@ -452,9 +470,9 @@ class LLMTurnSolver:
                  judge=None, judge_weight: float = 1.0, judge_prior_unknown: float = 0.1,
                  judge_real_rate: float | dict[str, float] | None = None, unknown_letters=None):
         from .judge import candidate_letters
-        from .search import build_prompt, example_reveals, styled
+        from .search import example_reveals, prompt_parts, styled
 
-        self._build_prompt, self._styled, self._reveals = build_prompt, styled, example_reveals
+        self._prompt_parts, self._styled, self._reveals = prompt_parts, styled, example_reveals
         self.example_reveal, self.show_called, self.reveal_seed = example_reveal, show_called, reveal_seed
         self.solver, self.clue, self.examples = solver, clue, list(examples)
         self.beams, self.keep, self.max_per_first_word = beams, keep, max_per_first_word
@@ -501,12 +519,14 @@ class LLMTurnSolver:
             return rate.get(self.clue.category, rate.get("*", 0.9))
         return rate
 
+    @timing.timed("the answer judge")
     def _judged(self, post: AnswerPosterior, info: dict) -> tuple[AnswerPosterior, dict]:
         """``post`` reweighted by the judge, plus what the judge said (stored on the turn)."""
         from .judge import apply_judge
 
         t0 = time.perf_counter()
         asked = list(post.answers) + ([normalize(self.truth)] if self.truth else [])
+        timing.count(answers=len(asked))
         scores = self.judge.judge(asked, self.clue)
         if "coverage" in info:  # sampling estimated how much of the model's probability the found answers hold
             prior = 1 - info["coverage"]
@@ -525,21 +545,39 @@ class LLMTurnSolver:
             out["truth_score"] = scores.get(normalize(self.truth))
         return new, out
 
-    def prompt(self, board: Board) -> str:
+    def prompt_parts(self, board: Board) -> tuple[str, str]:
+        """This turn's prompt as (the part every turn shares, this board's own block).
+
+        ``search.prompt_parts``: the two concatenate to the prompt. The first part is the header and
+        the worked examples, which only change from turn to turn with ``example_reveal="same"``, so
+        its KV cache can be computed once a game and extended each turn (``LLMSolver.warm_prompt``).
+        """
         called = self._reveals(self.examples, board, self.example_reveal, self.reveal_seed)
-        return self._build_prompt(self.clue, board, self.examples, style=self.style, show_board=self.show_board,
+        return self._prompt_parts(self.clue, board, self.examples, style=self.style, show_board=self.show_board,
                                   example_called=called, show_called=self.show_called)
+
+    def prompt(self, board: Board) -> str:
+        return "".join(self.prompt_parts(board))
 
     def __call__(self, board: Board) -> tuple[AnswerPosterior, dict]:
         t0 = time.perf_counter()
-        prompt = self.prompt(board)
+        with timing.span("build the prompt") as t:
+            shared, block = self.prompt_parts(board)
+            prompt = shared + block
+            t.count(characters=len(prompt))
+        # Every call below asks the model for this same prompt, so put it through the model once and
+        # let them copy its KV cache. ``shared`` is only worth keeping when it really is the same
+        # next turn, which ``example_reveal="same"`` (it rebuilds the examples' boards) is not.
+        self.solver.warm_prompt(prompt, shared=None if self.example_reveal == "same" else shared)
         beam = self.solver.beam_search(prompt, board, beams=self.beams, keep=self.keep,
                                        max_per_first_word=self.max_per_first_word, case=self.case,
                                        expand=self.expand)
-        carried = self._carried(board, set(beam.answer_logweights()))
-        if carried:  # add them as if the search had found them: same score, the model's log P
-            beam.paths += [self.solver.score(prompt, board, self._styled(a, self.style), self.case)
-                           for a in carried]
+        with timing.span("carry last turn's answers") as t:
+            carried = self._carried(board, set(beam.answer_logweights()))
+            t.count(answers=len(carried))
+            if carried:  # add them as if the search had found them: same score, the model's log P
+                beam.paths += self.solver.score_many(prompt, board, [self._styled(a, self.style) for a in carried],
+                                                     case=self.case)
         filled, fill_info = [], None
         if self.fill_slots is not None:  # also scored whole: the model's full log P
             t_fill = time.perf_counter()
@@ -556,22 +594,26 @@ class LLMTurnSolver:
             filled = [p.answer for p in fill.paths]
             fill_info = {"slots": fill.slots, "skipped": fill.skipped, "top_logprob": fill.top_logprob,
                          "seconds": time.perf_counter() - t_fill}
-        logw = beam.answer_logweights()
-        info: dict = {"beam": beam, "found_mass": sum(math.exp(w) for w in logw.values()),
-                      "carried": carried, "filled": filled, "fill": fill_info}
-        if logw:
-            best = max(logw, key=logw.get)
-            info["top_logprob"] = logw[best]
+        with timing.span("add up the answers") as t:
+            logw = beam.answer_logweights()
+            t.count(answers=len(logw))
+            info: dict = {"beam": beam, "found_mass": sum(math.exp(w) for w in logw.values()),
+                          "carried": carried, "filled": filled, "fill": fill_info}
+            if logw:
+                best = max(logw, key=logw.get)
+                info["top_logprob"] = logw[best]
         if self.n_samples:
             sample = self.solver.sample(prompt, board, n=self.n_samples, temperature=self.temperature,
                                         seed=self.sample_seed, case=self.case)
             post, hybrid = hybrid_posterior(beam, sample)
             info.update(sample=sample, coverage=hybrid.coverage, outside_ess=hybrid.outside_ess)
         else:
-            post = beam.posterior()
+            with timing.span("the posterior", answers=len(logw)):
+                post = beam.posterior()
         if self.truth:
-            info["truth_logprob"] = self.solver.score(prompt, board, self._styled(self.truth, self.style),
-                                                      self.case).logprob
+            with timing.span("score the true answer"):
+                info["truth_logprob"] = self.solver.score(prompt, board, self._styled(self.truth, self.style),
+                                                          self.case).logprob
         if self.judge is not None and not post.empty:
             post, info["judge"] = self._judged(post, info)
         info["seconds"] = time.perf_counter() - t0

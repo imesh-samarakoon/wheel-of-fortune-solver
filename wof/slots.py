@@ -28,6 +28,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from . import timing
 from .board import HIDDEN, LETTERS, Board, normalize
 
 
@@ -41,6 +42,7 @@ def hidden_words(board: Board) -> list[int]:
     return [i for i, w in enumerate(board_words(board)) if HIDDEN in w]
 
 
+@timing.timed("P(word per board word)")
 def word_marginals(probs: Mapping[str, float], board: Board) -> list[dict[str, float]]:
     """For each board word, P(it is w) over the candidate answers, most likely first.
 
@@ -90,6 +92,7 @@ def open_slots(marginals: list[dict[str, float]], board: Board,
 ANSWER_WORD_BONUS = 1000  # a word seen in a real answer outranks any word only in the word list
 
 
+@timing.timed("read the word list")
 def build_vocab(answers: Iterable, words_file: str | Path | None = None) -> Counter:
     """The words a single open board word can be filled with, and how highly each one ranks.
 

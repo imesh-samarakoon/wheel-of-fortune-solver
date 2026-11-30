@@ -30,6 +30,17 @@ MODEL = "Qwen/Qwen2.5-1.5B"
 # None = CUDA if you have it, else Apple Silicon ("mps"), else CPU. Force it with "cpu"/"cuda"/"mps".
 DEVICE = None
 
+# How many prompts' KV caches the model keeps. A turn asks the model for the same prompt several
+# times — the beam search, the fill pass, every answer carried from last turn — and each of those
+# used to put the whole prompt through the model again: measured at 1.8 s a time with the 1.5B model
+# against 3 ms to copy a cache it already has. 2 keeps this turn's prompt and the part every turn
+# shares (the header and the worked examples), so each turn only runs its own board line.
+# The cost is memory: ~14 MB per prompt for the 1.5B model in float32, on the GPU if you have one.
+# 0 = run the prompt again for every call, as it did before this was here. Reusing a cache changes
+# the answers' log-probabilities by ~2e-5 (the same tokens, in differently shaped matmuls), so 0 is
+# also the setting that reproduces numbers measured before it, bit for bit.
+PROMPT_CACHE = 2
+
 # =====================================================================================
 # 2. THE PUZZLES AND THE PROMPT
 # =====================================================================================
@@ -189,10 +200,45 @@ JUDGE_PRIOR_UNKNOWN = 0.1
 # re-measure with wof.judge.calibrate_real_rate after changing the model or a question's wording.
 JUDGE_REAL_RATE = None
 
+# =====================================================================================
+# 6. TIMING
+# =====================================================================================
+# Put a stopwatch on every step of every turn (wof/timing.py) and print the report at the end of a
+# game: how long a turn took, and where those seconds went — building the prompt, the beam search
+# (and inside it, the model's own forward passes against the Python around them), re-scoring the
+# answers carried from last turn, the fill-one-word pass, the judge's wait on the network, the
+# letter arithmetic, choosing a letter.
+#
+# The number to beat is the show's: a contestant calls a letter in about 3-5 seconds. Nothing can
+# be optimized before it is measured, and "it must be the model" is a guess until the report says
+# so. Timing costs about a microsecond per step, i.e. nothing it could distort.
+#
+# Off by default: it is for working on speed, not for watching a puzzle being solved. On, every turn
+# also says how long it and its slower steps took, and each game ends with the full breakdown.
+# `play.py --timing` turns it on for one run, `--no-timing` off again.
+TIMING = False
+
+# How many levels of the step tree to print. None = all of them; 2 is the overview (per turn, then
+# the big steps); 3 adds what each of those is made of.
+TIMING_DEPTH = None
+
+# Leave steps faster than this out of the report. 0 = print every one, however small.
+TIMING_MIN_SECONDS = 0.0
+
 
 # =====================================================================================
 # HELPERS — the two scripts build everything through these, so nothing is configured twice
 # =====================================================================================
+
+def start_timing(on: bool | None = None):
+    """Switch the step stopwatch on or off per ``TIMING`` (``wof.timing``); returns the timer.
+
+    Call it before anything else, so loading the model and reading the puzzles are measured too.
+    """
+    from wof import timing
+
+    return timing.enable(TIMING if on is None else on)
+
 
 def puzzles():
     """The bundled puzzle set (``wof.puzzles.Puzzles``): ``.play`` and ``.examples``."""
@@ -208,6 +254,7 @@ def load_model(quiet: bool = False):
     if not quiet:
         print(f"loading {MODEL} ...", flush=True)
     solver = LLMSolver(MODEL, device=DEVICE)
+    solver.prompt_cache = PROMPT_CACHE
     if not quiet:
         print(f"{solver.model_name} on {solver.device}: {len(solver.token_text):,} of its tokens can appear "
               f"inside an answer, {len(solver.end_ids)} can end one")
@@ -332,13 +379,14 @@ def status() -> None:
         line("puzzles", "FAILED", str(e))
 
     print("\n── SETTINGS " + "─" * 68)
-    for name in ("MODEL", "DEVICE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
+    for name in ("MODEL", "DEVICE", "PROMPT_CACHE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
                  "EXAMPLE_REVEAL", "SHOW_CALLED", "BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP",
                  "CASE", "POLICY", "KIND", "CARRY", "FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS",
                  "FILL_MIN_CONFIDENCE",
                  "SOLVE_AT", "SOLVE_MIN_TOP",
                  "SOLVE_SIGNAL", "GAME_SAMPLES", "USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT",
-                 "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE"):
+                 "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE", "TIMING", "TIMING_DEPTH",
+                 "TIMING_MIN_SECONDS"):
         value = globals()[name]
         print(f"  {name:<22} " + (str(value) if isinstance(value, Path) else repr(value)))
     print("\nedit config.py to change any of these, then:  python play.py   (or open explore.py)\n")

@@ -32,6 +32,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
+from . import timing
 from .board import HIDDEN, LETTERS, Board, normalize
 
 
@@ -117,6 +118,7 @@ class AnswerPosterior:
 
     # --- letter marginals -----------------------------------------------------
 
+    @timing.timed("P(letter per slot)")
     def slot_marginals(self) -> dict[int, dict[str, float]]:
         """{position: {letter: P}} for every hidden slot (candidates only: sums to 1 - unknown_mass)."""
         out: dict[int, dict[str, float]] = {i: defaultdict(float) for i in self.board.hidden_positions}
@@ -125,6 +127,7 @@ class AnswerPosterior:
                 out[i][a[i]] += p
         return {i: dict(sorted(d.items(), key=lambda t: -t[1])) for i, d in out.items()}
 
+    @timing.timed("P(letter in puzzle)")
     def presence(self, letters: str = LETTERS) -> dict[str, float]:
         """P(letter is somewhere in the hidden part of the puzzle), uncalled letters only."""
         out = {c: 0.0 for c in letters if c not in self.board.called}
@@ -138,6 +141,7 @@ class AnswerPosterior:
                 out[c] += self.unknown.mass * self.unknown.presence.get(c, 0.0)
         return dict(sorted(out.items(), key=lambda t: -t[1]))
 
+    @timing.timed("E[occurrences]")
     def expected_count(self, letters: str = LETTERS) -> dict[str, float]:
         out = {c: 0.0 for c in letters if c not in self.board.called}
         hidden = self.board.hidden_positions
@@ -191,12 +195,14 @@ class AnswerPosterior:
             total += z * -sum((q / z) * math.log2(q / z) for q in ps if q > 0)
         return total
 
+    @timing.timed("information per letter")
     def information_gain(self, letters: str = LETTERS) -> dict[str, float]:
         """Expected bits learned per letter, over the candidates only."""
         h = -sum(p * math.log2(p) for p in self._candidate_probs() if p > 0)
         out = {c: h - self.expected_entropy_after(c) for c in letters if c not in self.board.called}
         return dict(sorted(out.items(), key=lambda t: -t[1]))
 
+    @timing.timed("P(right after each letter)")
     def guess_right_after(self, letters: str = LETTERS) -> dict[str, float]:
         """P(the top answer is right once ``letter`` is called), per uncalled letter.
 

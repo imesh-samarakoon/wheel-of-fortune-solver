@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from . import timing
 from .board import LETTERS, normalize
 from .posterior import AnswerPosterior, Candidate, Unknown
 from .puzzles import Clue
@@ -98,6 +99,7 @@ class AnswerJudge(Protocol):
 
     name: str
 
+    @timing.timed("ask the judge")
     def judge(self, answers: Sequence[str], clue: Clue) -> dict[str, float]: ...
 
 
@@ -280,6 +282,7 @@ class FixedJudge:
     name: str = "fixed"
     asked: list[list[str]] = field(default_factory=list)
 
+    @timing.timed("ask the judge")
     def judge(self, answers: Sequence[str], clue: Clue) -> dict[str, float]:
         answers = [normalize(a) for a in answers]
         self.asked.append(answers)
@@ -329,6 +332,7 @@ class JevJudge:
     def _phrase_key(self, phrase: str, clue: Clue) -> str:
         return "|".join([self.model, f"q{QUESTION_VERSION}+{PHRASE_VERSION}", "", "", clue.hint, phrase])
 
+    @timing.timed("ask the judge")
     def judge(self, answers: Sequence[str], clue: Clue) -> dict[str, float]:
         """{answer: P(real)}. A category with a ``split`` (Same Name) is asked about each spelled-out
         phrase instead (``combine_readings``); answers that don't split get the whole-answer question."""
@@ -346,16 +350,20 @@ class JevJudge:
 
     def _cached_or_ask(self, items: list[str], clue: Clue, key: Callable[[str, Clue], str],
                        ask: Callable[[list[str]], dict[str, float]]) -> dict[str, float]:
-        out = {a: self._cache[key(a, clue)] for a in items if key(a, clue) in self._cache}
-        self.stats.cache_hits += len(out)
-        todo = [a for a in items if a not in out]
+        with timing.span("look in the cache", answers=len(items)):
+            out = {a: self._cache[key(a, clue)] for a in items if key(a, clue) in self._cache}
+            self.stats.cache_hits += len(out)
+            todo = [a for a in items if a not in out]
         for start in range(0, len(todo), self.batch):
-            scores = ask(todo[start:start + self.batch])
+            chunk = todo[start:start + self.batch]
+            with timing.span("wait for the answers", requests=1, answers=len(chunk)):
+                scores = ask(chunk)
             for a, q in scores.items():
                 self._cache[key(a, clue)] = q
             out.update(scores)
         if todo:
-            self._save()
+            with timing.span("save the cache", answers=len(todo)):
+                self._save()
         return out
 
     def _ask(self, answers: list[str], clue: Clue, state: str | None = None,
@@ -464,6 +472,7 @@ class JudgeResult:
     unknown: float            # ... and after
 
 
+@timing.timed("reweight the answers")
 def apply_judge(post: AnswerPosterior, scores: dict[str, float], *, weight: float = 1.0,
                 prior_unknown: float = 0.1, real_rate: float = 0.9,
                 unknown_letters: UnknownLetters = candidate_letters) -> tuple[AnswerPosterior, JudgeResult]:

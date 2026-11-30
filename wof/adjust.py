@@ -30,6 +30,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
+from . import timing
 from .board import Board
 from .posterior import AnswerPosterior, Candidate
 from .search import SearchResult
@@ -51,6 +52,7 @@ class HybridInfo:
         return self.found_mass / total if total > 0 else 1.0
 
 
+@timing.timed("beams plus samples")
 def hybrid_posterior(beam: SearchResult, sample: SearchResult) -> tuple[AnswerPosterior, HybridInfo]:
     """Beam answers at their exact probability, plus sampled answers the beams missed (estimated).
 
@@ -83,6 +85,7 @@ def hybrid_posterior(beam: SearchResult, sample: SearchResult) -> tuple[AnswerPo
     return AnswerPosterior(beam.board, cands), info
 
 
+@timing.timed("score the letters")
 def letter_scores(presence: dict[str, float], board: Board, truth: str) -> dict[str, float]:
     """Brier score and log loss of P(letter in puzzle) against the true answer (lower = better).
 

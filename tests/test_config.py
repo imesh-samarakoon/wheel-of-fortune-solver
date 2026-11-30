@@ -18,6 +18,9 @@ class StubSolver:
     def __init__(self, found):
         self.found = list(found)
 
+    def warm_prompt(self, prompt, shared=None):
+        pass  # no model, so no prompt cache to fill
+
     def beam_search(self, prompt, board, **kwargs):
         self.kwargs = kwargs
         paths = [Path(t, [TokenStep(" " + t, s, 0.0)]) for t, s in self.found if board.consistent(t)]

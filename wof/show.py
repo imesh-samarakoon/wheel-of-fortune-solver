@@ -23,16 +23,19 @@ def print_puzzle(puzzle: Puzzle, board: Board, reveal_answer: bool = False) -> N
     """The puzzle as the solver sees it: everything except the answer, which it never gets."""
     c = puzzle.clue
     _rule("THE PUZZLE" + (f"  ({puzzle.id})" if puzzle.id else ""))
-    print(f"category : {c.category}" + (f"   (aired {c.year})" if c.year else ""))
+    called = " ".join(sorted(board.called))
+    pad = max(len(board.template), len(called), len(puzzle.answer))
+    print(f"Category: {c.category}" + (f"   (aired {c.year})" if c.year else ""))
     if c.hint:
-        print(f"hint     : {c.hint}")
+        print(f"Hint:     {c.hint}")
     if c.context:
-        print(f"context  : {c.context}")
-    print(f"board    : {board.template}     ({board.n_hidden} hidden letters, "
-          f"{len(board.words)} word{'s' * (len(board.words) != 1)})")
+        print(f"Context:  {c.context}")
+    print(f"Board:    {board.template:<{pad}}   {board.n_hidden} hidden letter"
+          f"{'s' * (board.n_hidden != 1)}, {len(board.words)} word{'s' * (len(board.words) != 1)}")
     if board.called:
-        print(f"called   : {' '.join(sorted(board.called))}   (not in puzzle: {' '.join(sorted(board.absent)) or '-'})")
-    print(f"solution : {puzzle.answer if reveal_answer else '(hidden)'}   <- never shown to the model")
+        print(f"Called:   {called:<{pad}}   not in puzzle: {' '.join(sorted(board.absent)) or '-'}")
+    answer = puzzle.answer if reveal_answer else "(hidden)"
+    print(f"Solution: {answer:<{pad}}   never shown to the model")
 
 
 def print_prompt(prompt: str) -> None:
@@ -189,7 +192,7 @@ def print_truth_check(truth: Path, res: SearchResult) -> None:
         print("           Every letter probability above is computed as if the truth were impossible.")
 
 
-def fill_lines(fill: dict | None) -> list[str]:
+def fill_lines(fill: dict | None, timing: bool = False) -> list[str]:
     """One line per board word ``LLMSolver.fill_slots`` filled on a turn (``info["fill"]``)."""
     if not fill:
         return []
@@ -210,7 +213,7 @@ def fill_lines(fill: dict | None) -> list[str]:
            "no word fits": "nothing in the word list or the search fits it"}
     for r in fill.get("skipped", []):
         out.append(f"word {r['word'] + 1} {r['pattern']}: not filled, {why.get(r['reason'], r['reason'])}")
-    if out:
+    if out and timing and "seconds" in fill:
         out[-1] += f"   ({fill['seconds']:.1f}s)"
     return out
 
@@ -322,66 +325,125 @@ def _pct(p: float) -> str:
     return "  -  " if p is None or math.isnan(p) else f"{p:5.1%}" if p < 0.9995 else " 100%"
 
 
-def print_turn(turn, n_answers: int = 5, n_letters: int = 8) -> None:
-    """One turn of a game: the board, the solver's top answers, its letter probabilities, the call."""
+BAR_WIDTH = 20       # characters a bar is wide at 100%
+_EIGHTHS = "▏▎▍▌▋▊▉"  # the partial blocks, so a bar is accurate to an eighth of a character
+
+
+def bar(p: float, width: int = BAR_WIDTH) -> str:
+    """A probability as a bar, ``width`` characters wide at 100%, padded to that width.
+
+    Eye and number disagree about probabilities (is 29.8% twice 26.8%? it looks it, in a list), so
+    every probability printed per turn gets one of these next to it, all on the same scale.
+    """
+    if math.isnan(p):
+        return " " * width
+    eighths = max(0, min(round(p * width * 8), width * 8))
+    full, rest = divmod(int(eighths), 8)
+    return ("█" * full + (_EIGHTHS[rest - 1] if rest else "")).ljust(width)
+
+
+def _row(name: str, p: float, width: int, note: str = "") -> str:
+    """ "   SMALL TALK        26.8%  █████▍   <- the true answer", with the columns lined up."""
+    return f"   {name:<{width}}  {p:>6.1%}  {bar(p)}   {note}".rstrip()
+
+
+UNKNOWN_ANSWER = "(none of these)"  # the judge's "the answer is none of the candidates" share
+
+
+def print_turn(turn, n_answers: int = 5, n_letters: int = 8, timing: bool = False) -> None:
+    """One turn of a game: the board, the solver's top answers, its letter probabilities, the call.
+
+    Four blocks, in the order the turn happens: what it is looking at, the answers it believes in,
+    what those say about each letter, and what it does about it. Every probability is printed in the
+    same column with a bar on the same scale, so a turn can be read down the page.
+
+    ``timing``: also show how long the turn and its slower steps took (``config.TIMING``). Off,
+    because a turn's wall time only matters when you're working on speed, and it is the one number
+    that changes when nothing else about the turn did.
+    """
     b = turn.board
-    missed = " ".join(sorted(b.absent)) or "-"
-    _rule(f"TURN {turn.number}   {b.template}")
+    _rule(f"TURN {turn.number}")
+    called = " ".join(sorted(b.called))
+    pad = max(len(b.template), len(called))
+    print(f"Board:   {b.template:<{pad}}   {b.n_hidden} letter{'s' * (b.n_hidden != 1)} hidden")
     if b.called:
-        print(f"called so far: {' '.join(sorted(b.called))}   (not in puzzle: {missed})   "
-              f"{b.n_hidden} letter{'s' * (b.n_hidden != 1)} hidden")
-    extra = []
-    if "reused" in turn.info:
-        extra.append("no new model run: same board as the last turn, minus the wrong guess")
-    if "seconds" in turn.info:
-        extra.append(f"{turn.info['seconds']:.1f}s")
+        print(f"Called:  {called:<{pad}}   not in puzzle: {' '.join(sorted(b.absent)) or '-'}")
+
+    # --- the answers it believes in
+    shown = list(turn.top[:n_answers])
+    truth = turn.top[turn.truth_rank - 1][0] if turn.truth_rank and turn.truth_rank <= len(shown) else None
+    rows = shown + ([(UNKNOWN_ANSWER, turn.p_unknown)] if turn.p_unknown > 0.005 else [])
+    width = max([len(a) for a, _ in rows] + [len(UNKNOWN_ANSWER)])
+    bits = max(turn.entropy_bits, 0.0) + 0.0  # + 0.0: one candidate gives -0.0, which prints as "-0.00"
+    about = [f"{turn.n_candidates} candidate{'s' * (turn.n_candidates != 1)}", f"{bits:.2f} bits"]
     if turn.info.get("carried"):
-        extra.append(f"{len(turn.info['carried'])} carried over from the last turn")
+        about.append(f"{len(turn.info['carried'])} carried over from last turn")
     if turn.info.get("filled"):
-        extra.append(f"{len(turn.info['filled'])} found by filling a word")
+        about.append(f"{len(turn.info['filled'])} found by filling a word")
     if "coverage" in turn.info:
-        extra.append(f"beams cover ~{turn.info['coverage']:.0%} of the model's probability")
-    print(f"{turn.n_candidates} candidate answers, entropy {max(turn.entropy_bits, 0.0):.2f} bits"
-          + (f"   ({', '.join(extra)})" if extra else ""))
-    if turn.top:
-        mark = "RIGHT" if turn.top_correct else "wrong"
-        print(f"most likely  : {turn.top_answer}  {_pct(turn.p_top).strip()}  ({mark})")
-    else:
-        print("most likely  : (no candidates found)")
-    where = f"rank {turn.truth_rank}, {turn.p_truth:.1%}" if turn.truth_rank else "not among the candidates"
-    if turn.truth_rank != 1 and "truth_logprob" in turn.info and "top_logprob" in turn.info:
-        ratio = turn.info["truth_logprob"] - turn.info["top_logprob"]
-        where += f"   (scored directly, the model rates it {math.exp(ratio):.3g}x as likely as the top answer)"
-    print(f"true answer  : {where}")
-    for line in fill_lines(turn.info.get("fill")):
-        print("filled word  : " + line)
-    if len(turn.top) > 1:
-        print("top answers  : " + " · ".join(f"{a} {p:.1%}" for a, p in turn.top[1:n_answers]))
+        about.append(f"beams cover ~{turn.info['coverage']:.0%} of the model's probability")
+    if "reused" in turn.info:
+        about.append("no new model run: the same board as last turn, minus the wrong guess")
+    if timing and "seconds" in turn.info:
+        about.append(f"{turn.info['seconds']:.1f}s")
+    print(f"\nModel's top answers, and probabilities:   ({', '.join(about)})")
+    if not rows:
+        print("   (the search found nothing that fits the board)")
+    for a, p in rows:
+        print(_row(a, p, width, "<- the true answer" if a == truth else ""))
+    if truth is None:
+        where = ("not among the candidates" if turn.truth_rank is None
+                 else f"rank {turn.truth_rank}, at {turn.p_truth:.1%}")
+        if "truth_logprob" in turn.info and "top_logprob" in turn.info:
+            ratio = math.exp(turn.info["truth_logprob"] - turn.info["top_logprob"])
+            where += f"; scored on its own the model rates it {ratio:.3g}x the top answer"
+        print(f"   the true answer is {where}")
+    for line in fill_lines(turn.info.get("fill"), timing):
+        print(f"   filled: {line}")
+
+    # --- what a second model thinks of them
     judge = turn.info.get("judge")
     if judge:
-        truth = judge.get("truth_score")
-        print(f"judge        : {judge['name']}  P(none of these) {judge['prior_unknown']:.0%} -> {judge['unknown']:.0%}"
-              f"   (real_rate {judge.get('real_rate', math.nan):.2f})"
-              f"   ({judge['seconds']:.1f}s)" + (f"   true answer judged {truth:.0%} real" if truth is not None else ""))
-        rows = [(a, judge["scores"].get(a), judge["before"].get(a, 0.0), p) for a, p in turn.top[:n_answers]]
-        print("judged real  : " + " · ".join(f"{a} {q:.0%} ({b:.1%} -> {p:.1%})" for a, q, b, p in rows
-                                             if q is not None))
+        head = (f"\nAnswer judge ({judge['name']}):   P(none of these) {judge['prior_unknown']:.0%}"
+                f" -> {judge['unknown']:.0%}, a real answer rates {judge.get('real_rate', math.nan):.2f}")
+        print(head + (f", {judge['seconds']:.1f}s" if timing else ""))
+        for a, p in turn.top[:n_answers]:
+            q = judge["scores"].get(a)
+            if q is not None:
+                print(f"   {a:<{width}}  {q:>6.1%} real   {judge['before'].get(a, 0.0):>6.1%} -> {p:>6.1%}")
+        if judge.get("truth_score") is not None:
+            print(f"   the true answer is judged {judge['truth_score']:.0%} real")
+
+    # --- what that says about each letter
     letters = list(turn.presence.items())[:n_letters]
     if letters and not b.solved:
-        print("P(in puzzle) : " + "  ".join(f"{c} {_pct(p).strip()}" for c, p in letters))
-    if not math.isnan(turn.signal) and not b.solved:
-        print(f"solve signal : {turn.signal:.3f}  (lower = surer; it guesses at or below the threshold)")
-    if turn.held_back:
-        print(f"=> the solve signal is low enough to guess, but the top answer is only {turn.p_top:.0%} likely "
-              f"(P(none of these) {turn.p_unknown:.0%}): calls a letter instead")
+        print("\nLetter probabilities:")
+        for c, p in letters:
+            print(_row(c, p, width))
+
+    # --- and what it does about it
+    print("\nDecision: ", end="")
     if turn.guess:
-        verdict = ("RIGHT, it wins" if turn.guess_correct
-                   else "WRONG: ruled out for the rest of the game; no letter this turn")
-        print(f"=> solves instead of calling a letter: {turn.guess}  ...  {verdict}")
+        print(f"solves with {turn.guess}")
+    elif turn.called:
+        print(f"calls {turn.called}")
+    elif b.solved:
+        print("nothing left to call, the board is full")
+    else:
+        print("no letter left to call")
+    if not math.isnan(turn.signal) and not b.solved:
+        print(f"   Sureness: solve signal {turn.signal:.3f}   (lower = surer; it guesses at or below"
+              f" the threshold)")
+    if turn.held_back:
+        print(f"   Held back: sure enough to guess, but the top answer is only {turn.p_top:.0%} likely"
+              f" (none of these: {turn.p_unknown:.0%}), so it calls a letter instead")
     if turn.called:
-        result = f"appears {turn.count}x" if turn.hit else "NOT in the puzzle"
-        print(f"=> calls {turn.called}  (it said {turn.p_called:.1%} in puzzle, expected {turn.expected_called:.2f}x)"
-              f"  ...  {result}")
+        print(f"   Expected: {turn.expected_called:.2f} occurrence{'s' * (turn.expected_called != 1)}"
+              f"   ({turn.p_called:.1%} to be in the puzzle)")
+        print("   Reality:  " + (f"appears {turn.count}x" if turn.hit else "NOT in the puzzle"))
+    if turn.guess:
+        print("   Reality:  " + ("RIGHT, it wins" if turn.guess_correct
+                                 else "WRONG: ruled out for the rest of the game, no letter this turn"))
 
 
 def print_game(game) -> None:
@@ -458,3 +520,81 @@ def print_letter_history(game, letters: str | None = None) -> None:
             else:
                 cells.append(f"{_pct(t.presence.get(c, 0.0)):>6}")
         print(f"  {c:<6}  {'yes' if c in truth_letters else ' - ':>8}  " + "".join(cells))
+
+
+# --- where the seconds went (wof.timing) ----------------------------------------------------------
+
+def _secs(seconds: float, width: int = 0) -> str:
+    text = f"{seconds:.2f}s" if seconds < 10 else f"{seconds:.1f}s" if seconds < 1000 else f"{seconds:.0f}s"
+    return f"{text:>{width}}" if width else text
+
+
+def _units(span) -> str:
+    """A step's counters as text: ``212 passes, 1,840 rows``."""
+    return ", ".join(f"{v:,.0f} {k}" if v == int(v) else f"{v:,.1f} {k}" for k, v in span.units.items())
+
+
+def timing_table(span, depth: int | None = None, min_seconds: float = 0.0,
+                 total: float | None = None) -> list[str]:
+    """One line per step of a span tree: calls, total, its own share, and what it counted."""
+    rows = [(d, s) for d, s in span.rows(depth) if s.total >= min_seconds]
+    total = span.total if total is None else total
+    width = max((2 * d + len(s.name) for d, s in rows), default=4)
+    out = [f"  {'step':<{width}}  {'calls':>6}  {'total':>8}  {'self':>8}  {'share':>5}  {'each':>8}   counted"]
+    for d, s in rows:
+        share = f"{s.total / total:.0%}" if total > 0 else "-"
+        out.append(f"  {'  ' * d + s.name:<{width}}  {s.calls:>6}  {_secs(s.total, 8)}  "
+                   f"{_secs(s.self_seconds, 8)}  {share:>5}  "
+                   f"{_secs(s.total / s.calls, 8) if s.calls else '':>8}   {_units(s)}")
+    return out
+
+
+def print_timing(timer=None, *, since: int = 0, depth: int | None = None, label: str = "",
+                 min_seconds: float = 0.0, setup: bool = True) -> None:
+    """Where the seconds went: a line per turn, then every step of every turn added up.
+
+    ``since``: ignore the laps before this one (``len(timer.laps)`` taken before a game started, so
+    a batch can report one puzzle at a time). ``depth``: how many levels of the step tree to print
+    (``None`` = all). ``min_seconds``: leave out steps faster than this. ``setup``: also print the
+    one-off steps timed outside any turn (loading the model, reading the puzzles).
+    """
+    from . import timing
+
+    timer = timer or timing.TIMER
+    laps = timer.turns(since)
+    if not laps:
+        print("\nnothing was timed: switch timing on with TIMING = True in config.py "
+              "(or wof.timing.enable()).")
+        return
+    total = sum(lap.total for lap in laps)
+    _rule(f"TIMING   {label + '   ' if label else ''}{len(laps)} turn{'s' * (len(laps) != 1)}, "
+          f"{_secs(total)} in all")
+    per_turn = sorted(lap.total for lap in laps)
+    whole = timing.merge(laps, "turn")
+    model = whole.everywhere("forward")
+    print(f"  {_secs(total / len(laps))} a turn on average, slowest {_secs(per_turn[-1])}, "
+          f"fastest {_secs(per_turn[0])}.  A contestant on the show calls a letter in about 3-5s.")
+    if model.calls:
+        print(f"  the model itself ran {_secs(model.total)} of that ({model.total / total:.0%}), in "
+              f"{model.units.get('passes', 0):,.0f} forward passes of {model.units.get('rows', 0):,.0f} rows "
+              f"({1000 * model.total / model.calls:.0f}ms a pass); the other {_secs(total - model.total)} "
+              f"is everything around them.")
+
+    print("\n  per turn   (its steps, biggest first, while they are worth 2% of the turn)")
+    width = max(len(lap.note) for lap in laps)
+    for lap in laps:
+        steps = sorted(lap.children.values(), key=lambda s: -s.total)
+        worth = " · ".join(f"{s.name} {_secs(s.total)}" for s in steps[:8]
+                           if s.total >= 0.02 * lap.total)
+        print(f"  {lap.name:<8} {lap.note:<{width}}  {_secs(lap.total, 8)}   {worth}")
+
+    print(f"\n  every step, all {len(laps)} turn{'s' * (len(laps) != 1)} added up"
+          + (f" (steps under {min_seconds:g}s left out)" if min_seconds else ""))
+    for line in timing_table(whole, depth, min_seconds):
+        print(line)
+
+    one_off = timer.setup()
+    if setup and one_off is not None and one_off.total > 0:
+        print(f"\n  one-off, before the first turn ({_secs(one_off.total)}; not counted above)")
+        for line in timing_table(one_off, depth, min_seconds):
+            print(line)

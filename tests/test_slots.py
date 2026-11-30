@@ -26,6 +26,7 @@ class FakeSolver(LLMSolver):
     """Scores answers from a table (unknown answers: very unlikely); the "search" is a fixed result."""
 
     def __init__(self, table, found=()):
+        self.prompt_cache = 0  # nothing runs the model here, so there is no prompt cache to keep
         self.table = table
         self.found = list(found)
         self.scored: list[list[str]] = []
