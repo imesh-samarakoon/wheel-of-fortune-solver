@@ -11,8 +11,9 @@
     python play.py --verbose                every answer and letter probability, with timing
     python play.py --no-judge               play without the answer judge
     python play.py --no-fill                skip the fill-one-word pass
-    python play.py --compare                play it 3 times -- no fill/judge, judge only, fill
-                                             and judge -- and compare turns, mistakes, seconds/turn
+    python play.py --compare                play it 4 times -- no fill/judge, fill only, judge
+                                             only, fill and judge -- and compare turns, mistakes,
+                                             seconds/turn
     python play.py --batch 10 --compare      the same comparison, averaged over ten puzzles
 
 By default each turn prints one line: the board, the letters called so far, how many mistakes
@@ -160,6 +161,7 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> di
 # name, (fill on?, judge on?) -- what `--compare` runs each chosen puzzle through, in this order
 COMPARE_RUNS = (
     ("no fill, no judge", False, False),
+    ("fill only", True, False),
     ("judge only", False, True),
     ("fill + judge", True, True),
 )
@@ -268,8 +270,9 @@ def main(argv=None) -> None:
     ap.add_argument("--no-judge", action="store_true", help="play without the answer judge")
     ap.add_argument("--no-fill", action="store_true", help="skip the fill-one-word pass (faster)")
     ap.add_argument("--compare", action="store_true",
-                    help="play the puzzle(s) 3 times -- no fill or judge, judge only, fill and judge "
-                         "-- and print a table of turns, mistakes and seconds/turn for each")
+                    help="play the puzzle(s) 4 times -- no fill or judge, fill only, judge only, "
+                         "fill and judge -- and print a table of turns, mistakes and seconds/turn "
+                         "for each")
     ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
     ap.add_argument("--verbose", action="store_true",
                     help="every answer and letter probability behind each turn, timed")
