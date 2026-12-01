@@ -169,6 +169,12 @@ FILL_CONTEXTS = 1
 # Raise it to make filling fire later and less often (early on the candidates are mostly junk
 # anyway, so a fill there rarely pays for itself); 0 = fill on every turn it can.
 FILL_MIN_CONFIDENCE = 0.8
+# Fills scored per model pass. Only speed: the scores are the same at any size (up to float rounding).
+# Each pass copies the prompt's cache and reads the model's scores back once, so on a GPU (CUDA or a
+# Mac's "mps") bigger batches mean fewer of those round trips, at the price of memory for the pass's
+# scores (~150k numbers per token per fill). The older default, 32, was picked on a laptop CPU; 64 is
+# a guess for a GPU that has not been measured, so time it against 32 with TIMING on before keeping it.
+FILL_BATCH = 64
 
 # Solve instead of calling a letter once the solve signal is at or below this (lower = surer).
 # Roughly: 0.01 means the top answer is ~89% likely, 0.005 ~95%. None = never guess, just keep
@@ -230,7 +236,13 @@ JUDGE_REAL_RATE = None
 #
 # The number to beat is the show's: a contestant calls a letter in about 3-5 seconds. Nothing can
 # be optimized before it is measured, and "it must be the model" is a guess until the report says
-# so. Timing costs about a microsecond per step, i.e. nothing it could distort.
+# so. Timing costs about a microsecond per step, i.e. nothing it could distort -- except on a GPU
+# (CUDA, or a Mac's "mps"), which runs asynchronously: a model call returns once its work is queued,
+# so with no stopwatch help its seconds would be billed to whatever step next reads a number back.
+# So with TIMING on, the solver waits for the GPU at the end of each model call and each cache copy
+# (`LLMSolver._sync`), which makes every step's time its own. That wait stops the CPU from queueing the next
+# step's work while the GPU is busy, so a timed run is a little slower than an untimed one: use it to
+# see WHERE the seconds go, and compare total speed with TIMING off.
 #
 # Off by default: it is for working on speed, not for watching a puzzle being solved. On, every turn
 # also says how long it and its slower steps took, and each game ends with the full breakdown.
@@ -354,7 +366,7 @@ def turn_solver(solver, puzzle, examples, *, judge=None, vocab=None, truth: str 
         if vocab is None:
             raise ValueError("FILL_SLOTS is on, so turn_solver needs vocab=config.fill_vocab(examples_pool)")
         fill = dict(vocab=vocab, min_confidence=FILL_MIN_CONFIDENCE, max_words=FILL_MAX_WORDS,
-                    contexts=FILL_CONTEXTS, keep=8, max_slots=1, refill="changed", batch=32)
+                    contexts=FILL_CONTEXTS, keep=8, max_slots=1, refill="changed", batch=FILL_BATCH)
     return LLMTurnSolver(
         solver, puzzle.clue, examples,
         beams=BEAMS, keep=KEEP, max_per_first_word=MAX_PER_FIRST_WORD, expand=EXPAND, case=CASE,
@@ -640,7 +652,7 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("the word search", "how widely it hunts for whole answers that fit the board",
      ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE")),
     ("filling one word", "trying a word list in the last open board word (wof/slots.py)",
-     ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE")),
+     ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE", "FILL_BATCH")),
     ("calling a letter", "which letter each turn, and what carries over to the next one",
      ("POLICY", "KIND", "CARRY", "GAME_SAMPLES")),
     ("solving", "how sure it has to be before it guesses the whole answer",

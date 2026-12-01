@@ -25,6 +25,12 @@ does it for ``play.py`` and ``explore.py``). Measured: 1.5 microseconds per span
 with it off. A turn opens a few hundred spans and takes seconds, and nothing is timed per token or
 per candidate answer, so the measurement cannot move the numbers it reports.
 
+**On a GPU, a span only owns its own time because the solver waits for the device.** CUDA and Apple's
+MPS return from a model call as soon as the work is queued, and the real wait lands on whichever step
+next reads a value back (``float()``, ``.tolist()``). ``LLMSolver._sync`` waits for the device at the
+end of the model calls and cache copies while timing is on (never otherwise), so "forward" is the
+model and the steps after it are only what they do themselves.
+
 Everything here only records; ``show.print_timing`` formats it.
 """
 

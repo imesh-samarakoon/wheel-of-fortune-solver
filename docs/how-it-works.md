@@ -206,6 +206,14 @@ it did (forward passes, batch rows, answers scored, words tried). Every forward 
 goes through one method, so the model's own time is separable from the Python around it everywhere it
 happens. `show.print_timing` is the report; `turn.info["timing"]` is one turn's own tree.
 
+One caveat if you run on a GPU (CUDA, or a Mac's `mps`): those run asynchronously, so a stopwatch
+around a model call only sees the call being *queued*, and the seconds land on the next step that
+reads a number back (the beam search's candidate loop, the fill pass's score reading). With timing on
+the solver now waits for the device at the end of every model call and cache copy (`LLMSolver._sync`),
+so each step owns its own time. Timing-off runs don't wait, so a timed run is slightly slower than an
+untimed one: read the report for where the seconds go, not for the total. Reports taken before this
+on a GPU put the model's time under the wrong names.
+
 Below is the baseline it produced, with the defaults (`Qwen/Qwen2.5-1.5B`, float32, 16 beams,
 `EXPAND = 64`, fill on, no judge key, the true answer also scored each turn) on an ordinary 4-core
 cloud CPU with no GPU — a short puzzle and a long phrase:
