@@ -184,6 +184,7 @@ def test_entering_a_key_saves_it_to_env_and_uses_it_right_away(monkeypatch, tmp_
 
     env_file = tmp_path / ".env"
     monkeypatch.setattr(config, "ENV_FILE", env_file)
+    monkeypatch.setattr(config, "USE_JUDGE", True)  # off by default; this run has turned it on
     monkeypatch.delenv(judge_mod.API_KEY_ENV, raising=False)
     monkeypatch.setattr(term, "ask_yes_no", lambda q, default=False: "Enter" in q)  # yes, then no
     monkeypatch.setattr(term, "ask_secret", lambda *a, **k: ' "sk-test-abcdef123456" ')
@@ -219,7 +220,9 @@ def test_declining_the_key_offers_to_turn_the_judge_off_instead(monkeypatch, tmp
     from wof import term
 
     copy = tmp_path / "config.py"
-    copy.write_text(pathlib.Path(config.__file__).read_text())
+    # simulate someone who already turned the judge on, in their own config.py
+    copy.write_text(pathlib.Path(config.__file__).read_text().replace(
+        "\nUSE_JUDGE = False\n", "\nUSE_JUDGE = True\n", 1))
     monkeypatch.setattr(config, "CONFIG_FILE", copy)
     monkeypatch.setattr(config, "USE_JUDGE", True)  # restored by monkeypatch, which set_setting edits
     monkeypatch.setattr(term, "ask_yes_no", lambda q, default=False: "Turn the judge off" in q)

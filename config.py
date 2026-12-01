@@ -198,7 +198,9 @@ GAME_SAMPLES = 0
 #
 # It needs a TypeSafe API key in the TYPESAFE_API_KEY environment variable. With no key, the solver
 # plays without it and says so once. See docs/setup.md for how to get one and what it costs.
-USE_JUDGE = True
+#
+# Off by default, since it needs that key; turn it on once you have one.
+USE_JUDGE = False
 
 # The judge model, pinned on purpose: "jev-latest" moves with every release, which would quietly
 # shift your results.
