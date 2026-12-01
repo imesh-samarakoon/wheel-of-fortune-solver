@@ -11,9 +11,10 @@
     python play.py --verbose                every answer and letter probability, with timing
     python play.py --no-judge               play without the answer judge
     python play.py --no-fill                skip the fill-one-word pass
-    python play.py --compare                play it 4 times -- no fill/judge, fill only, judge
-                                             only, fill and judge -- and compare turns, mistakes,
-                                             seconds/turn
+    python play.py --compare                play it twice -- baseline, then the fill-one-word
+                                             approach -- and compare turns, mistakes, seconds/turn
+                                             (with an answer judge configured, four times instead:
+                                             no fill/judge, fill only, judge only, fill and judge)
     python play.py --batch 10 --compare      the same comparison, averaged over ten puzzles
     python play.py --compare --timing        the same, plus where each configuration's turns
                                              spent their time (share and seconds/turn per step)
@@ -23,11 +24,12 @@ have been made, and what the solver did about it. `--verbose` shows the full pic
 what the solver believes, why, and how long each step took -- and `--quiet` goes the other way,
 one line for the whole game. `--compare` is for measuring the effect of the fill-one-word pass and
 the answer judge: it plays the same puzzle(s) under each combination and prints one row per
-combination, averaged if there's more than one puzzle (pair it with `--batch` for that); add
-`--timing` to break each configuration's turns down by step, so you can see what's actually
-costing the seconds, not just how many of them there are. Settings (model, search width, which
-letter policy, whether the answer judge is on) all live in config.py — `python config.py` prints
-them and checks your setup.
+combination, averaged if there's more than one puzzle (pair it with `--batch` for that); with no
+answer judge configured (the default -- see config.USE_JUDGE), there's nothing for the judge to
+add, so it only compares baseline against the fill approach. Add `--timing` to break each
+configuration's turns down by step, so you can see what's actually costing the seconds, not just
+how many of them there are. Settings (model, search width, which letter policy, whether the
+answer judge is on) all live in config.py — `python config.py` prints them and checks your setup.
 """
 
 from __future__ import annotations
@@ -170,6 +172,13 @@ COMPARE_RUNS = (
     ("fill + judge", True, True),
 )
 
+# Without a judge, "judge only" and "fill + judge" would just repeat the first two rows, so
+# --compare drops to this pair instead: the baseline against the fill-one-word pass alone.
+NO_JUDGE_COMPARE_RUNS = (
+    ("baseline", False, False),
+    ("fill approach", True, False),
+)
+
 
 def _row(*cells: tuple[str, int]) -> str:
     """Left-justify every cell to its column's width and join with two spaces, so a header and
@@ -177,12 +186,12 @@ def _row(*cells: tuple[str, int]) -> str:
     return "  ".join(f"{text:<{width}}" for text, width in cells)
 
 
-def _many_widths(chosen) -> tuple[int, int, int]:
+def _many_widths(chosen, runs) -> tuple[int, int, int]:
     """(puzzle, category, solver version) column widths for the many-puzzle table: wide enough
     for the longest answer/category/configuration name, or the header, whichever is wider."""
     return (max(len("puzzle"), max(len(p.answer) for p in chosen)),
             max(len("category"), max(len(p.clue.category) for p in chosen)),
-            max(len("solver version"), max(len(name) for name, _, _ in COMPARE_RUNS)))
+            max(len("solver version"), max(len(name) for name, _, _ in runs)))
 
 
 def _print_many_header(widths: tuple[int, int, int]) -> None:
@@ -218,8 +227,8 @@ def _print_summary_table(rows: list[tuple[str, list[dict]]]) -> None:
 
 def _warn_if_no_judge() -> None:
     if config.make_judge(quiet=True) is None:
-        print("note: no answer judge available (see `python config.py`), so the 'judge only' and\n"
-              "      'fill + judge' rows below have no judge either -- they'll match the baseline.\n")
+        print("note: no answer judge available (see `python config.py`), so --compare only plays\n"
+              "      baseline vs. the fill approach below -- there's no judge to compare.\n")
 
 
 def _timing_breakdown(ranges: list[tuple[int, int]]):
@@ -269,26 +278,31 @@ def compare_runs(chosen, puzzles, args) -> None:
     doesn't scale. ``--timing`` (``config.TIMING`` on) also has each return a per-configuration
     step breakdown, printed after the summary table -- where a turn's seconds went, not just how
     many of them there were.
+
+    With no answer judge available, ``judge`` is ``None`` and there's nothing for "judge only" or
+    "fill + judge" to show beyond the first two rows, so this runs ``NO_JUDGE_COMPARE_RUNS``
+    instead -- baseline against the fill approach alone.
     """
     from wof import term
 
     _warn_if_no_judge()
     solver = config.load_model(verbose=args.verbose)
     judge = config.make_judge(quiet=True)
+    runs = COMPARE_RUNS if judge is not None else NO_JUDGE_COMPARE_RUNS
     with term.spinner("reading the word list for the fill-one-word pass"):
         vocab = config.fill_vocab(puzzles.examples)
     fill_before = config.FILL_SLOTS
     try:
         if len(chosen) == 1:
-            rows, timings = _compare_single(chosen[0], solver, puzzles, args, judge, vocab)
+            rows, timings = _compare_single(chosen[0], solver, puzzles, args, judge, vocab, runs)
         else:
-            rows, timings = _compare_many(chosen, solver, puzzles, args, judge, vocab)
+            rows, timings = _compare_many(chosen, solver, puzzles, args, judge, vocab, runs)
     finally:
         config.FILL_SLOTS = fill_before
     _print_summary_table(rows)
     if config.TIMING:
         print("TIMING -- where each configuration's turns spent their time\n")
-        for i, (name, _, _) in enumerate(COMPARE_RUNS):
+        for i, (name, _, _) in enumerate(runs):
             if i:
                 print()
             n_turns, span = timings[name]
@@ -296,7 +310,7 @@ def compare_runs(chosen, puzzles, args) -> None:
         print()
 
 
-def _compare_single(puzzle, solver, puzzles, args, judge, vocab):
+def _compare_single(puzzle, solver, puzzles, args, judge, vocab, runs):
     """One puzzle: the ordinary turn-by-turn transcript under each configuration's own heading.
 
     Returns ``(rows, timings)`` -- ``rows`` for ``_print_summary_table``, ``timings`` (name ->
@@ -307,7 +321,7 @@ def _compare_single(puzzle, solver, puzzles, args, judge, vocab):
     transcript_args = argparse.Namespace(**{**vars(args), "quiet": False, "verbose": False})
     rows = []
     timings = {}
-    for i, (name, fill_on, judge_on) in enumerate(COMPARE_RUNS):
+    for i, (name, fill_on, judge_on) in enumerate(runs):
         if i:
             print()
         print(f"{name}:")
@@ -320,9 +334,9 @@ def _compare_single(puzzle, solver, puzzles, args, judge, vocab):
     return rows, timings
 
 
-def _compare_many(chosen, solver, puzzles, args, judge, vocab):
+def _compare_many(chosen, solver, puzzles, args, judge, vocab, runs):
     """Several puzzles, serial: one table, a row per puzzle per configuration, puzzle ascending,
-    then configuration in ``COMPARE_RUNS`` order -- each row prints as soon as that puzzle finishes
+    then configuration in ``runs`` order -- each row prints as soon as that puzzle finishes
     that configuration, so the table fills in as the games are played rather than all at once at
     the end.
 
@@ -330,14 +344,14 @@ def _compare_many(chosen, solver, puzzles, args, judge, vocab):
     """
     from wof import timing
 
-    widths = _many_widths(chosen)
+    widths = _many_widths(chosen, runs)
     _print_many_header(widths)
     silent_args = argparse.Namespace(**{**vars(args), "quiet": True, "verbose": False, "silent": True})
-    per_config: dict[str, list[dict]] = {name: [] for name, _, _ in COMPARE_RUNS}
-    ranges: dict[str, list[tuple[int, int]]] = {name: [] for name, _, _ in COMPARE_RUNS}
+    per_config: dict[str, list[dict]] = {name: [] for name, _, _ in runs}
+    ranges: dict[str, list[tuple[int, int]]] = {name: [] for name, _, _ in runs}
     n = len(chosen)
     for k, puzzle in enumerate(chosen, 1):
-        for name, fill_on, judge_on in COMPARE_RUNS:
+        for name, fill_on, judge_on in runs:
             config.FILL_SLOTS = fill_on
             label = f"{k:>3}/{n}  "
             since = len(timing.TIMER.laps)
@@ -346,8 +360,8 @@ def _compare_many(chosen, solver, puzzles, args, judge, vocab):
             per_config[name].append(result)
             ranges[name].append((since, len(timing.TIMER.laps)))
             print(_format_many_row(puzzle, name, result, widths))
-    rows = [(name, per_config[name]) for name, _, _ in COMPARE_RUNS]
-    timings = {name: _timing_breakdown(ranges[name]) for name, _, _ in COMPARE_RUNS}
+    rows = [(name, per_config[name]) for name, _, _ in runs]
+    timings = {name: _timing_breakdown(ranges[name]) for name, _, _ in runs}
     return rows, timings
 
 

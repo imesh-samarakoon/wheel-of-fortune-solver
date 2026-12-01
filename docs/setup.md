@@ -154,15 +154,17 @@ and lets one request carry one question per candidate.
 
 ### Running without it
 
-Nothing breaks. With no key, `play.py` and `explore.py` print one note and play on. To stop being
-asked, set `USE_JUDGE = False` in `config.py`, or pass `play.py --no-judge`.
+Nothing breaks, and this is how it ships: `USE_JUDGE = False` in `config.py` by default, so
+`python config.py` skips it outright (no key, no prompt) and `play.py --compare` only measures
+baseline against the fill approach — there's no judge yet to add a third thing to compare.
 
 What you give up: on puzzles where the model can't find the real answer, the solver stays confident
 in whatever junk it did find, guesses it, and gets it wrong.
 
 ### Turning it on
 
-The short way — make an account at <https://typesafe.ai>, create an API key in its console, then:
+The short way — make an account at <https://typesafe.ai>, create an API key in its console, set
+`USE_JUDGE = True` in `config.py`, then:
 
 ```bash
 python config.py        # "answer judge off: no TYPESAFE_API_KEY" -> "Enter a TypeSafe API key now?"
