@@ -251,6 +251,14 @@ GAME_SAMPLES = 0
 # Off by default, since it needs that key; turn it on once you have one.
 USE_JUDGE = False
 
+# Which puzzle categories the judge is asked about. None = every category. A list (or one name)
+# restricts it to those categories, matched on the puzzle's category case-insensitively; every other
+# puzzle is played as if USE_JUDGE were off, and no judge questions are asked or paid for. The
+# wordplay categories are where it earns its keep, because there the model's own probabilities are
+# least able to tell a real answer from board-fitting junk: JUDGE_CATEGORIES = ["BEFORE & AFTER"]
+# uses it for Before & After puzzles only (their category names are in data/puzzles.json).
+JUDGE_CATEGORIES = None
+
 # The judge model, pinned on purpose: "jev-latest" moves with every release, which would quietly
 # shift your results.
 JUDGE_MODEL = "jev-1.14.0"
@@ -420,13 +428,27 @@ def fill_vocab(pool):
     return build_vocab(pool, FILL_WORDS_FILE)
 
 
+def judge_applies(category: str) -> bool:
+    """Is the answer judge asked about puzzles of this category? (``JUDGE_CATEGORIES``; ``None`` = all)"""
+    if JUDGE_CATEGORIES is None:
+        return True
+    names = [JUDGE_CATEGORIES] if isinstance(JUDGE_CATEGORIES, str) else JUDGE_CATEGORIES
+    return category.strip().upper() in {str(n).strip().upper() for n in names}
+
+
 def turn_solver(solver, puzzle, examples, *, judge=None, vocab=None, truth: str | None = None):
     """An ``LLMTurnSolver`` wired up from this file: what ``play_letters`` calls each turn.
 
     ``truth``: the real answer, scored directly each turn so you can see how likely the model
     rates it even when the search misses it. It never changes a call.
+
+    ``judge`` is only used for a puzzle whose category ``JUDGE_CATEGORIES`` allows; for any other
+    it is dropped here, so the game is played without one.
     """
     from wof.calling import LLMTurnSolver
+
+    if judge is not None and not judge_applies(puzzle.clue.category):
+        judge = None
 
     fill = None
     if FILL_SLOTS:
@@ -728,7 +750,7 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("solving", "how sure it has to be before it guesses the whole answer",
      ("SOLVE_AT", "SOLVE_MIN_TOP", "SOLVE_SIGNAL")),
     ("the answer judge", "a second model's opinion: real English, or board-fitting junk?",
-     ("USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT", "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE")),
+     ("USE_JUDGE", "JUDGE_CATEGORIES", "JUDGE_MODEL", "JUDGE_WEIGHT", "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE")),
     ("timing", "the step stopwatch, and the report at the end of a game",
      ("TIMING", "TIMING_DEPTH", "TIMING_MIN_SECONDS")),
 )

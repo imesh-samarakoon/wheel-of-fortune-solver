@@ -129,6 +129,10 @@ question explaining the wordplay (`judge.CATEGORY_RULES`), and Same Name answers
 first — `"STRAWBERRY & PAPER JAM"` becomes `"Strawberry Jam"` + `"Paper Jam"`, each asked about
 separately, because the judge rated `"Strawberry & Paper Fan"` as real as the truth.
 
+The judge can also be limited to some categories: `JUDGE_CATEGORIES = ["BEFORE & AFTER"]` asks it about
+Before & After puzzles only and plays every other puzzle as if it were off (no questions asked, none
+paid for). The default, `None`, asks about every category.
+
 The judge is **optional**. Everything works without it; the solver is simply more willing to believe
 a confident-looking piece of nonsense.
 

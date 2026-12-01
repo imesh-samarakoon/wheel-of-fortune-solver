@@ -476,3 +476,41 @@ def test_there_is_no_draft_when_it_is_off_or_is_the_main_model_itself(monkeypatc
         monkeypatch.setattr(config, "DRAFT_MODEL", draft)
         assert config.load_model(quiet=True, verbose=False).draft is None
         assert len(loaded) == 1
+
+
+# --- JUDGE_CATEGORIES: the judge only for some kinds of puzzle ------------------------------------------
+
+def test_the_judge_is_asked_about_every_category_by_default(monkeypatch):
+    monkeypatch.setattr(config, "JUDGE_CATEGORIES", None)
+    assert config.judge_applies("PHRASE") and config.judge_applies("BEFORE & AFTER")
+
+
+def test_the_shipped_default_leaves_the_judge_on_for_every_category():
+    assert config.JUDGE_CATEGORIES is None
+
+
+@pytest.mark.parametrize("setting", [["BEFORE & AFTER"], ("before & after",), "Before & After", [" before & after "]])
+def test_the_judge_can_be_limited_to_before_and_after(monkeypatch, setting):
+    monkeypatch.setattr(config, "JUDGE_CATEGORIES", setting)
+    assert config.judge_applies("BEFORE & AFTER") and config.judge_applies("Before & After")
+    assert not config.judge_applies("PHRASE") and not config.judge_applies("SAME NAME")
+
+
+def test_a_puzzle_outside_the_chosen_categories_is_played_without_the_judge(monkeypatch):
+    monkeypatch.setattr(config, "FILL_SLOTS", False)
+    monkeypatch.setattr(config, "JUDGE_CATEGORIES", ["BEFORE & AFTER"])
+    judge = FixedJudge({})
+    phrase = config.turn_solver(None, from_text("SMALL TALK", "PHRASE"), [], judge=judge)
+    wordplay = config.turn_solver(None, from_text("CHARIOTS OF FIRE EXTINGUISHERS", "BEFORE & AFTER"), [], judge=judge)
+    assert phrase.judge is None
+    assert wordplay.judge is judge
+    monkeypatch.setattr(config, "JUDGE_CATEGORIES", None)
+    assert config.turn_solver(None, from_text("SMALL TALK", "PHRASE"), [], judge=judge).judge is judge
+
+
+def test_override_can_set_judge_categories_from_the_command_line(monkeypatch):
+    monkeypatch.setattr(config, "JUDGE_CATEGORIES", None)
+    config.override('JUDGE_CATEGORIES=["BEFORE & AFTER"]')
+    assert config.JUDGE_CATEGORIES == ["BEFORE & AFTER"]
+    config.override("JUDGE_CATEGORIES=BEFORE & AFTER")  # a bare word is a string
+    assert config.judge_applies("BEFORE & AFTER") and not config.judge_applies("PHRASE")

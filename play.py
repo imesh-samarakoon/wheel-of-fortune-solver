@@ -151,7 +151,7 @@ def play_one(puzzle, solver, puzzles, args, judge, vocab, label: str = "") -> di
               f"{r['wrong_guesses']} wrong guess(es)  ({elapsed:.0f}s)", flush=True)
     elif args.verbose:
         show.print_game(game)
-        if judge is not None and hasattr(judge, "stats"):
+        if judge is not None and config.judge_applies(puzzle.clue.category) and hasattr(judge, "stats"):
             s = judge.stats
             print(f"\nanswer judge: {s.questions} question(s) asked, {s.cache_hits} answered from the "
                   f"cache, {s.requests} request(s), {s.seconds:.1f}s waiting")
