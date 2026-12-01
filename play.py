@@ -394,11 +394,20 @@ def main(argv=None) -> None:
     ap.add_argument("--quiet", action="store_true", help="one line for the whole game instead of one per turn")
     ap.add_argument("--verbose", action="store_true",
                     help="every answer and letter probability behind each turn, timed")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                    help="override a config.py setting for this run, e.g. --set DTYPE=float16 "
+                         "--set BEAM_MARGIN=4 (repeat for several; the value is a Python literal, or a bare word "
+                         "for a string); `python config.py` lists them")
     ap.add_argument("--no-score-truth", dest="score_truth", action="store_false",
                     help="don't also score the true answer each turn (it never changes a call)")
     args = ap.parse_args(argv)
     if args.compare and (args.no_judge or args.no_fill):
         ap.error("--compare already runs every combination of fill and judge; drop --no-judge/--no-fill")
+    for item in args.set:
+        try:
+            config.override(item)
+        except ValueError as e:
+            ap.error(str(e))
     if args.verbose or args.timing:
         config.TIMING = True
     config.start_timing()  # before anything else, so loading the model and the puzzles are timed too

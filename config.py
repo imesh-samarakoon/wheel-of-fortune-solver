@@ -47,6 +47,14 @@ MODEL = "Qwen/Qwen2.5-1.5B"
 # None = CUDA if you have it, else Apple Silicon ("mps"), else CPU. Force it with "cpu"/"cuda"/"mps".
 DEVICE = None
 
+# Numeric precision of the model: None = float32 on a CPU or a Mac's GPU ("mps"), the model's own
+# on CUDA; or "float16" / "bfloat16" / "float32". Half precision moves half as many bytes per weight
+# and per cached key, and a GPU multiplies it faster, so it is the first thing to try for speed on a
+# Mac. The price is the log-probabilities: they move by ~1e-2 instead of ~1e-5, which is far below
+# what separates two answers but is not nothing. "bfloat16" needs a recent macOS and chip;
+# "float16" runs on any Apple GPU. Check the game results against float32 before keeping it.
+DTYPE = None
+
 # How many prompts' KV caches the model keeps. A turn asks the model for the same prompt several
 # times — the beam search, the fill pass, every answer carried from last turn — and each of those
 # used to put the whole prompt through the model again: measured at 1.8 s a time with the 1.5B model
@@ -117,6 +125,39 @@ MAX_PER_FIRST_WORD = None
 
 # Finished answers to keep from one search.
 KEEP = 64
+
+# Run a partial answer through the model only once it is the one being extended, instead of the moment
+# it is created (wof/search.py ``_beam_search_lazy``). A pass is then at most BEAMS rows, not every
+# answer alive, and nothing is run that gets pruned before its turn. Same answers (same scores up to
+# float rounding); False = the first implementation, for comparing against.
+LAZY_BEAMS = True
+
+# Extend this many board positions in one pass (needs LAZY_BEAMS). 1 = the exact position-synchronous
+# search. More = fewer passes IN PRINCIPLE, but a one-character token always lands on the next
+# position, so on real puzzles the passes barely fall while more rows are wasted: left at 1 unless you
+# are measuring it. It changes which answers are found, so check the game results.
+BEAM_WINDOW = 1
+
+# Drop a partial answer more than this many nats (log-probability) behind the best one at its position.
+# None = keep BEAMS at every position regardless. Fewer rows per pass once a few answers dominate; it
+# can lose answers the plain search finds. 4 means "e^-4 = 2% as likely as the best". (Needs LAZY_BEAMS.)
+BEAM_MARGIN = None
+
+# A second, smaller model that does the beam search while MODEL only scores what it finds: the
+# search is ~20 passes one after the other, the scoring is one batched pass. None = off. It must share
+# MODEL's tokenizer (same model family, e.g. "Qwen/Qwen2.5-0.5B" for the 1.5B). The probabilities in the
+# game are still MODEL's; what changes is which answers it gets to score. Costs the memory of both.
+DRAFT_MODEL = None
+# How many beams / finished answers the draft keeps. None = BEAMS / KEEP. The draft is cheap, so these
+# can be wider than BEAMS and KEEP: scoring finalists is the cheap part of the main model's work.
+DRAFT_BEAMS = None
+DRAFT_KEEP = None
+
+# Skip the beam search on a turn when last turn's top answer still fits the board and held at least
+# this much probability: just re-score last turn's best answers (CARRY of them) and fill. None = always
+# search. 0.9 = skip when the solver was 90% sure and nothing has ruled that answer out. Nothing new can be found
+# on a skipped turn, so a wrong early favourite can stick: the game results have to say whether that happens.
+SKIP_SEARCH_ABOVE = None
 
 # Write answers only in ANSWER_STYLE. Leave this as is. Set to None and, once letters are showing,
 # the model copies the board line in capitals ("ZEEPING THE ZAIN THING") because copying is so
@@ -293,19 +334,42 @@ def load_model(quiet: bool = False, verbose: bool = True):
 
     if verbose:
         with term.step(f"loading {MODEL}", quiet=quiet) as s:
-            solver = LLMSolver(MODEL, device=DEVICE)
+            solver = LLMSolver(MODEL, device=DEVICE, **_dtype_kw())
             solver.prompt_cache = PROMPT_CACHE
-            s.label = f"{solver.model_name} on {solver.device}"
+            solver.lazy_beams = LAZY_BEAMS
+            s.label = f"{solver.model_name} on {solver.device}" + (f" ({DTYPE})" if DTYPE else "")
             s.ok(f"{len(solver.token_text):,} of its tokens can appear inside an answer, "
                  f"{len(solver.end_ids)} can end one")
+        solver.draft = _load_draft(quiet)
         return solver
 
     size = _downloaded_size_gb(MODEL)
     label = f"loading {MODEL}" + (f"  ({size:.1f} GB)" if size else "")
     with term.spinner(label) if not quiet else nullcontext():
-        solver = LLMSolver(MODEL, device=DEVICE, quiet=True)
+        solver = LLMSolver(MODEL, device=DEVICE, quiet=True, **_dtype_kw())
         solver.prompt_cache = PROMPT_CACHE
+        solver.lazy_beams = LAZY_BEAMS
+    solver.draft = _load_draft(quiet)
     return solver
+
+
+def _dtype_kw() -> dict:
+    """``dtype=DTYPE`` for ``LLMSolver``, or nothing at all when ``DTYPE`` is ``None`` (its own default)."""
+    return {"dtype": DTYPE} if DTYPE else {}
+
+
+def _load_draft(quiet: bool = False):
+    """The draft model (``DRAFT_MODEL``), loaded the same way as the main one, or ``None`` if there isn't one."""
+    from wof import term
+    from wof.search import LLMSolver
+
+    if not DRAFT_MODEL:
+        return None
+    with term.spinner(f"loading the draft model {DRAFT_MODEL}") if not quiet else nullcontext():
+        draft = LLMSolver(DRAFT_MODEL, device=DEVICE, quiet=True, **_dtype_kw())
+    draft.prompt_cache = PROMPT_CACHE
+    draft.lazy_beams = LAZY_BEAMS
+    return draft
 
 
 def make_judge(quiet: bool = False):
@@ -374,6 +438,8 @@ def turn_solver(solver, puzzle, examples, *, judge=None, vocab=None, truth: str 
         example_reveal=EXAMPLE_REVEAL, show_called=SHOW_CALLED, carry=CARRY, fill_slots=fill,
         truth=truth, judge=judge, judge_weight=JUDGE_WEIGHT, judge_prior_unknown=JUDGE_PRIOR_UNKNOWN,
         judge_real_rate=JUDGE_REAL_RATE,
+        window=BEAM_WINDOW, margin=BEAM_MARGIN, draft_beams=DRAFT_BEAMS, draft_keep=DRAFT_KEEP,
+        skip_search_above=SKIP_SEARCH_ABOVE,
     )
 
 
@@ -645,12 +711,13 @@ LABEL = 22  # the label column, so the setup lines and their marks line up
 
 SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("the model", "which language model, where it runs, what it keeps between calls",
-     ("MODEL", "DEVICE", "PROMPT_CACHE")),
+     ("MODEL", "DEVICE", "DTYPE", "PROMPT_CACHE")),
     ("the puzzles and the prompt", "what the model reads before this board",
      ("PUZZLES_FILE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
       "EXAMPLE_REVEAL", "SHOW_CALLED")),
     ("the word search", "how widely it hunts for whole answers that fit the board",
-     ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE")),
+     ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE", "LAZY_BEAMS", "BEAM_WINDOW", "BEAM_MARGIN",
+      "DRAFT_MODEL", "DRAFT_BEAMS", "DRAFT_KEEP", "SKIP_SEARCH_ABOVE")),
     ("filling one word", "trying a word list in the last open board word (wof/slots.py)",
      ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE", "FILL_BATCH")),
     ("calling a letter", "which letter each turn, and what carries over to the next one",
@@ -662,6 +729,23 @@ SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("timing", "the step stopwatch, and the report at the end of a game",
      ("TIMING", "TIMING_DEPTH", "TIMING_MIN_SECONDS")),
 )
+
+
+def override(item: str) -> None:
+    """Set one setting for this run from ``"NAME=VALUE"`` (``play.py --set``): the value is a Python
+    literal (``4``, ``None``, ``0.9``, ``"float16"``), or a bare word, which is taken as a string."""
+    import ast
+
+    name, sep, text = item.partition("=")
+    name = name.strip().upper()
+    known = {n for _, _, names in SETTING_GROUPS for n in names}
+    if not sep or name not in known:
+        raise ValueError(f"--set wants NAME=VALUE with NAME one of the settings in `python config.py`, got {item!r}")
+    try:
+        value = ast.literal_eval(text.strip())
+    except (ValueError, SyntaxError):
+        value = text.strip()
+    globals()[name] = value
 
 
 def settings() -> dict[str, object]:

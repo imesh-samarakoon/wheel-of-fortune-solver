@@ -439,6 +439,21 @@ class LLMTurnSolver:
 
     ``expand``: next tokens each partial answer tries (``LLMSolver.beam_search``); ``None`` = ``beams``.
 
+    ``window`` / ``margin``: ``LLMSolver.beam_search``'s (several board positions per pass; drop
+    candidates far behind the best). Both change which answers are found.
+
+    Speed settings that change what the solver sees (all off by default; ``config.py`` has them):
+
+    - **A draft model.** If ``solver.draft`` is a second, smaller ``LLMSolver``, it does the beam
+      search (``draft_beams`` wide, default ``beams``; ``draft_keep`` finalists, default ``keep``)
+      and the main model only scores those finalists, whole, in one batched pass. The probabilities
+      in the posterior are still the main model's own; what changes is which answers get
+      considered: the draft's top answers instead of the main model's.
+    - **Skipping the search** (``skip_search_above``): on a later turn whose previous top answer
+      still fits the board and held at least this much probability, skip the beam search and just
+      re-score last turn's best answers (``carry`` of them) under the new board. It never searches
+      on a turn after a miss on the top answer, since that answer no longer fits.
+
     ``fill_slots``: settings for ``LLMSolver.fill_slots``, which must include ``vocab`` (e.g.
     ``dict(vocab=slots.build_vocab(examples), min_confidence=0.8)``), or ``None`` = off. After
     the search and ``carry``: once every other word of the phrase is settled (its
@@ -486,7 +501,9 @@ class LLMTurnSolver:
                  fill_slots: dict | None = None, expand: int | None = None,
                  truth: str | None = None,
                  judge=None, judge_weight: float = 1.0, judge_prior_unknown: float = 0.1,
-                 judge_real_rate: float | dict[str, float] | None = None, unknown_letters=None):
+                 judge_real_rate: float | dict[str, float] | None = None, unknown_letters=None,
+                 window: int = 1, margin: float | None = None, draft_beams: int | None = None,
+                 draft_keep: int | None = None, skip_search_above: float | None = None):
         from .judge import candidate_letters
         from .search import example_reveals, prompt_parts, styled
 
@@ -500,6 +517,8 @@ class LLMTurnSolver:
         self.case = style if case == "same" else case
         self.fill_slots = fill_slots
         self.expand = expand
+        self.window, self.margin = window, margin
+        self.draft_beams, self.draft_keep, self.skip_search_above = draft_beams, draft_keep, skip_search_above
         self.judge, self.judge_weight = judge, judge_weight
         self.judge_prior_unknown, self.judge_real_rate = judge_prior_unknown, judge_real_rate
         self.unknown_letters = unknown_letters or candidate_letters
@@ -525,6 +544,36 @@ class LLMTurnSolver:
         if not self._later_turn(board):
             return []
         return [a for a, _ in last.top(len(last)) if board.consistent(a) and a not in found][:self.carry]
+
+    def _skip_search(self, board: Board) -> bool:
+        """Is the previous turn's top answer still standing and sure enough to skip this turn's search?"""
+        last = self._last
+        if self.skip_search_above is None or not self.carry or last is None or not self._later_turn(board):
+            return False
+        top = last.top(1)
+        return bool(top) and top[0][1] >= self.skip_search_above and board.consistent(top[0][0])
+
+    def _search(self, prompt: str, board: Board, shared: str):
+        """This turn's candidate answers: the beam search, by the draft model if there is one."""
+        from .search import SearchResult
+
+        if self._skip_search(board):  # carried answers (scored next) are all there is
+            return SearchResult("beam", prompt, board, [])
+        draft = getattr(self.solver, "draft", None)
+        kw = dict(max_per_first_word=self.max_per_first_word, case=self.case, expand=self.expand)
+        if self.window != 1 or self.margin is not None:
+            kw.update(window=self.window, margin=self.margin)
+        if draft is None:
+            return self.solver.beam_search(prompt, board, beams=self.beams, keep=self.keep, **kw)
+        beam = draft.beam_search(prompt, board, beams=self.draft_beams or self.beams,
+                                 keep=self.draft_keep or self.keep, **kw)
+        with timing.span("the main model scores the draft's answers") as t:
+            # each distinct answer, as written, scored whole under the main model: its own log P
+            texts = list(dict.fromkeys(p.text.lstrip(" ") for p in beam.paths))
+            t.count(answers=len(texts))
+            scored = self.solver.score_many(prompt, board, texts, case=self.case, batch=32)
+        beam.paths = sorted(scored, key=lambda p: -p.logprob)
+        return beam
 
     def real_rate(self) -> float:
         """``judge_real_rate`` for this puzzle's category (a dict falls back to its "*" entry, then 0.9)."""
@@ -587,9 +636,10 @@ class LLMTurnSolver:
         # let them copy its KV cache. ``shared`` is only worth keeping when it really is the same
         # next turn, which ``example_reveal="same"`` (it rebuilds the examples' boards) is not.
         self.solver.warm_prompt(prompt, shared=None if self.example_reveal == "same" else shared)
-        beam = self.solver.beam_search(prompt, board, beams=self.beams, keep=self.keep,
-                                       max_per_first_word=self.max_per_first_word, case=self.case,
-                                       expand=self.expand)
+        draft = getattr(self.solver, "draft", None)
+        if draft is not None:
+            draft.warm_prompt(prompt, shared=None if self.example_reveal == "same" else shared)
+        beam = self._search(prompt, board, shared)
         with timing.span("carry last turn's answers") as t:
             carried = self._carried(board, set(beam.answer_logweights()))
             t.count(answers=len(carried))

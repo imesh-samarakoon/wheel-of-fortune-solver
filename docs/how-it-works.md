@@ -299,6 +299,53 @@ difference in any answer's log P being 2.6e-05: the same tokens through differen
 `config.PROMPT_CACHE = 0` restores the old path exactly, for anyone reproducing numbers measured
 before it.
 
+### The next round: cut the model's own time
+
+With the clock honest on a GPU (above), a 25-puzzle run on an Apple-silicon laptop put 68-85% of every
+turn inside `forward`: 3.4 s of beam search and 1.0 s of fill. Nothing outside the model was left to
+shave, so everything below is about how much the model is asked to do, and each one is a `config.py`
+setting that can be flipped back (`play.py --set NAME=VALUE` for one run).
+
+**Frontier-only beam search (`LAZY_BEAMS`, on).** The first search put a partial answer through the model
+the moment it was created, in one batch with everything alive: the ~16 being extended, ~16 per position
+ahead of them that were only waiting (fed a masked padding token), and answers a better arrival at their
+position would push out before they were ever extended. Now a candidate is just `(parent, token, score)`
+until its position is the one being extended, and only then does it run: one token on its parent's cached
+keys and values. A pass is at most `BEAMS` rows, nothing runs that gets pruned first, and there is no
+cache reordering and no padding rows. The answers are the same ones in the same order (checked against the
+old search on four puzzles; scores differ by ~5e-5, float rounding from the different batch shapes), and on a
+CPU with the 0.5B model it was 1.5-1.9x faster. One subtlety found by a test: an answer that fills the
+board used to be finished the moment it appeared, so the `BEAMS` cap at the last position started over
+every step and one search could finish more answers than it has beams, which is why `KEEP = 64` is worth
+having next to `BEAMS = 16`. The new search finishes them the next pass to keep that.
+
+**Half precision (`DTYPE`).** `"float16"` or `"bfloat16"`: half the bytes per weight and per cached key, and
+a faster multiply on a GPU. Log-probabilities move by ~1e-2 instead of ~1e-5; the game results say whether
+that matters.
+
+**A draft model (`DRAFT_MODEL`).** The search is ~20 passes one after the other; scoring is one batched pass.
+So let a smaller model of the same family (`Qwen/Qwen2.5-0.5B` for the 1.5B) do the search, wider and
+cheaper, and have the main model score the draft's finalists whole. Every probability in the posterior is
+still the main model's own; what changes is which answers it gets to score.
+
+**Skipping the search (`SKIP_SEARCH_ABOVE`).** When last turn's top answer still fits the board and held at
+least this much probability, re-score last turn's best answers and fill, and don't search. Nothing new can
+be found on such a turn, which is the risk.
+
+**Things that were tried and did not pay.**
+
+- *`BEAM_WINDOW`* (extend several positions per pass, to need fewer passes). It needs no fewer: a
+  one-character token always lands on the next position, so each pass makes work for the one after it, and
+  the number of passes is the longest chain of tokens among the kept answers, not the board length over the
+  window. Measured on `A WISH COME TRUE` and `BURT LANCASTER` (0.5B, CPU): windows of 3, 8 and 100 took
+  17/17/17 and 14/14/14 passes against 17 and 15, with up to 12x the rows per pass, and were 1.5-3x slower.
+- *`BEAM_MARGIN`* (drop candidates far behind the best at their position). With `BEAMS` already capping a
+  pass at 16 rows it saves almost nothing, and it loses answers: a margin of 4 nats kept 23 of the 59
+  answers the plain search found on the first puzzle.
+- *A custom shared-prompt attention.* The search used to copy every row's view of the prompt's keys and
+  values each step. Frontier-only search cuts the rows 4-6x, which cuts that copy by the same factor, and the
+  rest would mean replacing `transformers`' attention function for a single-digit-percent gain.
+
 ## 10. What this is not
 
 - **Not a measurement of how good the model is at the real show.** The bundled puzzles are

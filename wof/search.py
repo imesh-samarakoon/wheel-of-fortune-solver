@@ -554,6 +554,8 @@ class LLMSolver:
             device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         if dtype is None:  # float32 on CPU/Apple (accurate log-probs, bf16 is slow on many CPUs); native on CUDA
             dtype = "auto" if device == "cuda" else torch.float32
+        elif isinstance(dtype, str) and dtype != "auto":  # "float16" / "bfloat16" / "float32"
+            dtype = getattr(torch, dtype)
         self.model_name, self.device = model_name, device
         with timing.span("load tokenizer"):
             self.tok = AutoTokenizer.from_pretrained(model_name)
@@ -570,6 +572,12 @@ class LLMSolver:
         # ~1.8s to compute but 3ms to copy. 2 = this turn's prompt and the part shared by every turn.
         # 0 = keep nothing, i.e. what every call did before: the same numbers, bit for bit.
         self.prompt_cache = 2
+        # beam_search: only run a partial answer through the model once it is the one being extended
+        # (``_beam_search_lazy``), not the moment it is created (``_beam_search_cached``). Same answers.
+        self.lazy_beams = True
+        # A smaller model that does the searching for this one (``calling.LLMTurnSolver``): it writes the
+        # candidate answers and this model scores them, in one batched pass instead of ~20 sequential ones.
+        self.draft: LLMSolver | None = None
         self._prompts: dict[str, tuple] = {}  # prompt -> (log-probs after it, its KV cache), oldest first
 
     # vocabulary ----------------------------------------------------------------------------------
@@ -1094,8 +1102,16 @@ class LLMSolver:
     @timing.timed("beam search")
     def beam_search(self, prompt: str, board: Board, beams: int = 16, keep: int | None = None,
                     trace_top: int = 8, max_per_first_word: int | None = None,
-                    case: str | None = None, expand: int | None = None) -> SearchResult:
+                    case: str | None = None, expand: int | None = None,
+                    window: int = 1, margin: float | None = None) -> SearchResult:
         """The most likely board-fitting answers, found by beam search under the board constraint.
+
+        Two implementations of the same search (``LLMSolver.lazy_beams`` picks, on by default):
+        ``_beam_search_lazy`` only puts a partial answer through the model once its position is
+        the one being extended, and ``_beam_search_cached`` does it the moment it is created.
+        They find the same answers; see ``_beam_search_lazy`` for why the first is cheaper and
+        for ``window`` and ``margin``, which only it supports. The rest of this description is
+        the search itself, and applies to both.
 
         The search is **position-synchronous**: only partial answers that have written the same
         number of board characters are ever compared, and at most ``beams`` are kept at each
@@ -1135,7 +1151,24 @@ class LLMSolver:
 
         The result's ``words`` lists every word the search wrote in each board word, which
         ``fill_slots`` draws on.
+
+        ``window`` / ``margin``: see ``_beam_search_lazy`` (they change which answers are found).
         """
+        if self.lazy_beams:
+            res = self._beam_search_lazy(prompt, board, beams, keep, trace_top, max_per_first_word,
+                                         case, expand, window, margin)
+            if res is not None:
+                return res
+        if window != 1 or margin is not None:
+            raise ValueError("window and margin need the lazy search: LLMSolver.lazy_beams must be on, "
+                             "with a transformers version whose KV cache can share the prompt")
+        return self._beam_search_cached(prompt, board, beams, keep, trace_top, max_per_first_word, case, expand)
+
+    def _beam_search_cached(self, prompt: str, board: Board, beams: int, keep: int | None,
+                            trace_top: int, max_per_first_word: int | None, case: str | None,
+                            expand: int | None) -> SearchResult:
+        """``beam_search`` the way it first worked: every partial answer is put through the model
+        the moment it is created, so a batch holds all the live ones (waiting ones as masked padding)."""
         torch = self.torch
         keep = keep or beams
         template = " " + board.template
@@ -1252,6 +1285,202 @@ class LLMSolver:
                         cache.reorder_cache(idx)
                         mask, logp = mask[idx], logp[idx]
                         self._sync()
+        finished.sort(key=lambda p: -p.logprob)
+        timing.count(answers=len(finished))
+        return SearchResult("beam", prompt, board, finished[:keep], trace, words=bank.words)
+
+    def _beam_search_lazy(self, prompt: str, board: Board, beams: int, keep: int | None, trace_top: int,
+                          max_per_first_word: int | None, case: str | None, expand: int | None,
+                          window: int, margin: float | None) -> SearchResult | None:
+        """The same search as ``_beam_search_cached``, but a partial answer only runs when it is needed.
+
+        In the first version every partial answer goes through the model the moment it is created,
+        in one batch with everything else alive: ~16 answers that are being extended, plus ~16 per
+        position ahead of them that are only waiting (fed a masked padding token), plus ones that
+        a better arrival at their position will push out before they are ever extended. Here a
+        candidate is just ``(parent, token, score)`` until its position is the one being
+        extended, and only then does it run: one token on top of its parent's cached keys and
+        values. So a pass is at most ``beams`` rows instead of everything alive, nothing is run
+        that gets pruned first, and a row has no cache of its own until it has run (so no cache
+        reordering, no padding rows). The answers are the same: which candidates survive at a
+        position depends only on their scores, not on when they ran (the log-probs differ by float
+        rounding, since the rows are batched differently).
+
+        ``window``: how many board positions to extend in one pass. 1 (the default) is the
+        position-synchronous search exactly: nothing at position *p* is extended before everything
+        that could still arrive at *p* has. A larger window extends positions ``p_min`` through
+        ``p_min + window - 1`` together, which needs ~``window``-fold fewer passes (a pass costs
+        about the same however few rows it holds) but extends some candidates before the better
+        ones have arrived at their position. So it is a different search, not a shortcut to the
+        same one: those early rows are wasted work when the better ones would have pushed them
+        out, and their children can take the places of candidates the exact search keeps at later
+        positions. Probabilities are still the model's own; which answers are found shifts at the
+        margin (for the better or the worse), which is for the game results to say.
+
+        It also saves fewer passes than the arithmetic suggests. A candidate one position ahead of
+        a row that has just run (any one-character token) has to wait for the next pass whatever
+        the window is, so the number of passes is the length of the longest chain of tokens among
+        the kept answers, not the number of positions divided by the window. Measure before
+        trusting it.
+
+        ``margin``: drop a candidate more than this many nats behind the best at its position
+        (``None`` = keep ``beams`` regardless). Fewer rows per pass once a few answers dominate,
+        e.g. late in a game; it can lose answers the plain search finds.
+
+        Returns ``None`` if this ``transformers`` version's cache can't share the prompt between
+        rows, which this search needs (``beam_search`` then uses ``_beam_search_cached``).
+        """
+        torch = self.torch
+        if window < 1:
+            raise ValueError("window must be at least 1")
+        keep = keep or beams
+        template = " " + board.template
+        L = len(template)
+        legal = self.legal_ids(board, case)
+        logp0, cache = self._start(prompt)
+        if not self.share_prompt or not share_prompt_cache(cache):
+            return None
+        n_prompt = cache.get_seq_length()
+        layers = cache.layers
+        nl = len(layers)
+        _, kv_heads, _, head_dim = layers[0].prefix_keys.shape
+        dev = self.device
+
+        class Node:  # a partial answer that has run: ``kv`` = its answer tokens' keys and values, all layers
+            __slots__ = ("score", "text", "steps", "n", "kv")
+
+            def __init__(self, score, text, steps, n, kv):
+                self.score, self.text, self.steps, self.n, self.kv = score, text, steps, n, kv
+
+        root = Node(0.0, "", [], 0, None)
+        # position -> candidates there (score, text, steps, parent Node, token id), best first
+        pending: dict[int, list] = defaultdict(list)
+        finished: list[Path] = []
+        trace: list[dict] = []
+        bank = _WordBank(template)
+        nodes, logp = [root], logp0  # the answers about to be extended and their next-token log-probs
+        while True:
+            if nodes:
+                with timing.span("next tokens for each beam", steps=1, beams=len(nodes)):
+                    # Rows at the same position pick from the same legal tokens, so each position is one
+                    # gather, one logsumexp and one top-k, then three bulk reads.
+                    by_pos: dict[int, list[int]] = defaultdict(list)
+                    for k, nd in enumerate(nodes):
+                        by_pos[len(nd.text)].append(k)
+                    grown: dict[int, tuple] = {}
+                    for pos, ks in by_pos.items():
+                        ids = legal[pos]
+                        if not len(ids):  # nothing fits here: these answers are dead ends
+                            continue
+                        sub = logp[torch.tensor(ks, device=dev)[:, None], ids]  # [rows here, fitting tokens]
+                        vals, j = sub.topk(min(expand or beams, len(ids)), dim=1)
+                        fits = torch.logsumexp(sub, dim=1).tolist()
+                        toks, vals = ids[j].tolist(), vals.tolist()
+                        for r, k in enumerate(ks):
+                            grown[k] = (fits[r], vals[r], toks[r])
+                    fresh = []
+                    for k, nd in enumerate(nodes):
+                        if k not in grown:
+                            continue
+                        fit, vs, tids = grown[k]
+                        for v, tid in zip(vs, tids):
+                            tok = self.token_text[tid]
+                            text = nd.text + tok
+                            fresh.append((nd.score + v, text, nd.steps + [TokenStep(tok, v, fit)], nd, tid))
+                            bank.add(text, len(nd.text), nd.score + v)
+                with timing.span("keep the best beams", candidates=len(fresh)):
+                    # Keep the best `beams` at each position the new candidates landed on (and the
+                    # first-word cap, and the margin, within each position).
+                    landing: dict[int, list] = defaultdict(list)
+                    for c in fresh:
+                        landing[len(c[1])].append(c)
+                    new_ids, capped, new_kept = {id(c) for c in fresh}, 0, []
+                    for pos, news in landing.items():
+                        pool = sorted(pending[pos] + news, key=lambda c: -c[0])
+                        floor = pool[0][0] - margin if margin is not None else -math.inf
+                        per_word: dict[str | None, int] = defaultdict(int)
+                        kept = []
+                        for c in pool:
+                            if len(kept) >= beams or c[0] < floor:
+                                continue
+                            if max_per_first_word:
+                                key = open_word(c[1], template)
+                                if key is not None and per_word[key] >= max_per_first_word:
+                                    capped += 1
+                                    continue
+                                per_word[key] += 1
+                            kept.append(c)
+                        pending[pos] = kept
+                        new_kept += [c for c in kept if id(c) in new_ids]
+                    new_kept.sort(key=lambda c: -c[0])
+                    trace.append({
+                        "step": len(trace),
+                        "position": min(len(nd.text) for nd in nodes),
+                        "rows": len(nodes),  # partial answers extended this pass
+                        "live": [(c[1], c[0]) for c in new_kept[:trace_top]],
+                        "n_live": sum(len(v) for v in pending.values()),
+                        "finished": [(p.text, p.logprob) for p in sorted(finished, key=lambda p: -p.logprob)[:trace_top]],
+                        "n_finished": len(finished),
+                        "capped": capped,
+                    })
+            # Answers that fill the board run in the very next pass, to be finished with log P(stop), and
+            # leave: as in the first version, where they were finished the step they were made, so the
+            # `beams` cap at the last position starts over every step and a search can finish more
+            # answers than it has beams (what makes ``keep`` larger than ``beams`` worth having).
+            frontier = pending.pop(L, [])
+            pending = defaultdict(list, {q: v for q, v in pending.items() if v})
+            if not pending and not frontier:
+                break
+            # The rest of the pass: every candidate at the front `window` positions, each on its parent's cache.
+            if pending:
+                p_min = min(pending)
+                frontier += [c for q in sorted(pending) if q < p_min + window for c in pending.pop(q)]
+            with timing.span("the beams through the model", beams=len(frontier)):
+                with timing.span("stack the parents' caches"):
+                    parents = [c[3] for c in frontier]
+                    ns = [p.n for p in parents]
+                    deepest = max(ns)
+                    if deepest:  # every parent's keys and values, padded on the right to the deepest one
+                        zero = layers[0].prefix_keys.new_zeros(2 * nl, kv_heads, deepest, head_dim)
+                        stack = torch.stack([zero[:, :, :deepest] if p.kv is None else
+                                             torch.nn.functional.pad(p.kv, (0, 0, 0, deepest - p.n))
+                                             for p in parents])  # [rows, 2 * layers, kv heads, deepest, dim]
+                        for i, layer in enumerate(layers):
+                            layer.keys, layer.values = stack[:, 2 * i], stack[:, 2 * i + 1]
+                    else:
+                        stack = None
+                        empty = layers[0].prefix_keys.new_zeros(len(frontier), kv_heads, 0, head_dim)
+                        for layer in layers:
+                            layer.keys = layer.values = empty
+                    n_t = torch.tensor(ns, device=dev)
+                    # a row sees the prompt, its own parent's tokens (not the padding after them) and itself
+                    mask = torch.cat([torch.ones(len(ns), n_prompt, dtype=torch.long, device=dev),
+                                      (torch.arange(deepest, device=dev)[None] < n_t[:, None]).long(),
+                                      torch.ones(len(ns), 1, dtype=torch.long, device=dev)], dim=1)
+                    tokens = torch.tensor([c[4] for c in frontier], device=dev)
+                    pos_ids = (n_prompt + n_t)[:, None]
+                    self._sync()
+                out = self._run(tokens[:, None], attention_mask=mask, position_ids=pos_ids, use_cache=True,
+                                **{self._cache_kw(): cache})
+                cache = self._cache_of(out)
+                layers = cache.layers
+                with timing.span("log-probs", beams=len(frontier)):
+                    logp = torch.log_softmax(out.logits[:, -1].float(), dim=-1)
+                    # this token's keys and values, to hand to its own children
+                    new = torch.stack([t[:, :, -1:] for layer in layers for t in (layer.keys, layer.values)], dim=1)
+                    self._sync()
+                done = [b for b, c in enumerate(frontier) if len(c[1]) == L]
+                if done:  # filled the board: add log P(stop) and finish
+                    with timing.span("finish the answers", answers=len(done)):
+                        stops = torch.logsumexp(logp[torch.tensor(done, device=dev)][:, self.end_ids], dim=1).tolist()
+                        for b, stop in zip(done, stops):
+                            finished.append(Path(frontier[b][1], frontier[b][2], end_logprob=stop))
+                alive = [b for b, c in enumerate(frontier) if len(c[1]) < L]
+                nodes = [Node(frontier[b][0], frontier[b][1], frontier[b][2], ns[b] + 1,
+                              new[b] if ns[b] == 0 else torch.cat([stack[b, :, :, :ns[b]], new[b]], dim=2))
+                         for b in alive]
+                if len(alive) < len(frontier):
+                    logp = logp[torch.tensor(alive, device=dev)] if alive else logp[:0]
         finished.sort(key=lambda p: -p.logprob)
         timing.count(answers=len(finished))
         return SearchResult("beam", prompt, board, finished[:keep], trace, words=bank.words)

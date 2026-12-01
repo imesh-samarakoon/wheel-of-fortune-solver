@@ -412,3 +412,19 @@ def test_quiet_loading_silences_the_noisy_logger_and_restores_it():
         assert logger.level == logging.WARNING
     finally:
         logger.setLevel(logging.NOTSET)
+
+
+def test_override_sets_a_setting_from_a_name_value_string(monkeypatch):
+    for name in ("BEAM_MARGIN", "DTYPE", "BEAMS", "SKIP_SEARCH_ABOVE"):
+        monkeypatch.setattr(config, name, getattr(config, name))  # so the run restores them
+    config.override("beam_margin=4.5")
+    config.override("DTYPE=float16")  # a bare word is a string
+    config.override("BEAMS = 32")
+    config.override("SKIP_SEARCH_ABOVE=None")
+    assert (config.BEAM_MARGIN, config.DTYPE, config.BEAMS, config.SKIP_SEARCH_ABOVE) == (4.5, "float16", 32, None)
+
+
+@pytest.mark.parametrize("bad", ["NOT_A_SETTING=1", "BEAMS", "=3"])
+def test_override_refuses_what_is_not_a_setting(bad):
+    with pytest.raises(ValueError, match="NAME=VALUE"):
+        config.override(bad)

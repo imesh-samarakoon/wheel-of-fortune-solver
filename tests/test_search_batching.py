@@ -56,7 +56,7 @@ def chain():
     table = torch.randn(V, V) * 2
     logp = torch.log_softmax(table, dim=-1)  # logp[a][b] = log P(next token b | last token a)
     s = LLMSolver.__new__(LLMSolver)
-    s.torch, s.device, s.share_prompt = torch, "cpu", False
+    s.torch, s.device, s.share_prompt, s.lazy_beams = torch, "cpu", False, False
     s.model, s.token_text = FakeModel(table), {i: t for i, t in enumerate(TOKENS) if t != "\n"}
     s.end_ids = torch.tensor([END])
     s.tok = type("Tok", (), {"decode": staticmethod(lambda ids: TOKENS[ids[0]])})()
@@ -189,3 +189,155 @@ def test_without_timing_nothing_waits_so_the_cpu_and_gpu_keep_overlapping():
     timing.disable()
     s._sync()
     assert s.torch.synced == []
+
+
+# --- the frontier-only search, against a model that remembers the whole answer ----------------------
+#
+# The Markov stand-in above only looks at the last token, so it cannot tell whether each row was given
+# its own history. This one's next-token distribution depends on (the sum of every token so far) mod 7
+# and the last token, and it reads that sum back out of the KV cache the search hands it, through the
+# attention mask. A parent cache stacked in the wrong order, padded wrongly or masked wrongly changes
+# a distribution, and the brute force below disagrees.
+
+N_PROMPT, MOD = 5, 7
+
+
+class HistoryModel:
+    def __init__(self, table):
+        self.table = table  # [MOD * V, V]
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=None, past_key_values=None):
+        cache = past_key_values
+        rows = input_ids.shape[0]
+        first = cache.layers[0]
+        seen = first.keys.shape[-2]  # answer tokens in the cache so far (padding included)
+        ids = first.keys[:, 0, :, 0] if seen else torch.zeros(rows, 0)  # the token ids each row wrote there
+        visible = attention_mask[:, N_PROMPT:N_PROMPT + seen].to(ids.dtype)
+        history = (ids * visible).sum(1).long()
+        last = input_ids[:, 0]
+        assert torch.equal(position_ids[:, 0], N_PROMPT + visible.sum(1).long()), "a row got another row's position"
+        assert attention_mask.shape[1] == N_PROMPT + seen + 1
+        for layer in cache.layers:  # this token's keys and values: its id, in every slot
+            kv = last.float()[:, None, None, None].expand(rows, 2, 1, 3).contiguous()
+            layer.update(kv, kv)
+        return type("Out", (), {"logits": self.table[(history + last) % MOD * V + last][:, None],
+                                "past_key_values": cache})()
+
+    __call__ = forward
+
+
+@pytest.fixture
+def memory():
+    pytest.importorskip("transformers")
+    from transformers import DynamicCache
+
+    torch.manual_seed(1)
+    table = torch.randn(MOD * V, V) * 2
+    logp = torch.log_softmax(table, dim=-1)
+    s = LLMSolver.__new__(LLMSolver)
+    s.torch, s.device, s.share_prompt, s.lazy_beams = torch, "cpu", True, True
+    s.model, s.token_text = HistoryModel(table), {i: t for i, t in enumerate(TOKENS) if t != "\n"}
+    s.end_ids = torch.tensor([END])
+
+    def start(prompt, shared=None):
+        cache = DynamicCache()
+        for i in range(2):  # a "prompt" of N_PROMPT tokens in a two-layer model
+            cache.update(torch.zeros(1, 2, N_PROMPT, 3), torch.zeros(1, 2, N_PROMPT, 3), i)
+        return logp[0][None].clone(), cache
+
+    s._start = start
+
+    def legal_ids(board, case=None):
+        template, allowed = " " + board.template, frozenset("ABC")
+        return [torch.tensor([i for i, t in s.token_text.items() if token_fits(template, allowed, pos, t)],
+                             dtype=torch.long) for pos in range(len(template))]
+
+    s.legal_ids = legal_ids
+    return s, logp
+
+
+def _brute(solver, board):
+    """Every tokenization of the board -> its log P and log P(stop), by walking the same model by hand."""
+    table = solver.model.table
+    logp = torch.log_softmax(table, dim=-1)
+    template, found = " " + board.template, {}
+
+    def grow(pos, ids, history, last, total):
+        if pos == len(template):
+            found[tuple(ids)] = (total, float(logp[(history + last) % MOD * V + last][END]))
+            return
+        for i, t in enumerate(TOKENS[:-1]):
+            if token_fits(template, frozenset("ABC"), pos, t):
+                # the model is shown ``last`` with ``history`` = the ids before it
+                grow(pos + len(t), ids + [i], history + last, i,
+                     total + float(logp[(history + last) % MOD * V + last][i]))
+
+    grow(0, [], 0, 0, 0.0)
+    return found
+
+
+def _compare_to_brute(res, want):
+    assert len(res.paths) == len(want) > 20
+    for p in res.paths:
+        total, stop = want[tuple(TOKENS.index(s.text) for s in p.steps)]
+        assert math.isclose(sum(s.logprob for s in p.steps), total, abs_tol=1e-5)
+        assert math.isclose(p.end_logprob, stop, abs_tol=1e-5)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_both_searches_give_every_answer_the_probability_its_own_history_implies(memory, lazy):
+    solver, _ = memory
+    solver.lazy_beams = lazy
+    board = Board.from_answer("ABC AB")
+    _compare_to_brute(solver.beam_search("p", board, beams=10_000, keep=10_000), _brute(solver, board))
+
+
+def test_a_window_never_needs_more_passes_and_every_probability_is_still_the_models(memory):
+    solver, _ = memory
+    board = Board.from_answer("ABC AB")
+    exact = solver.beam_search("p", board, beams=4, keep=1000)
+    want = _brute(solver, board)
+    for window in (2, 3, 8):
+        wide = solver.beam_search("p", board, beams=4, keep=1000, window=window)
+        assert wide.paths[0].text == exact.paths[0].text  # the best answer is still the best
+        for p in wide.paths:
+            total, stop = want[tuple(TOKENS.index(s.text) for s in p.steps)]
+            assert math.isclose(p.logprob, total + stop, abs_tol=1e-5)
+        assert len(wide.trace) <= len(exact.trace)  # never more passes (often the same: see _beam_search_lazy)
+
+
+def test_a_window_with_room_for_every_candidate_is_the_whole_search(memory):
+    solver, _ = memory
+    board = Board.from_answer("ABC AB")
+    _compare_to_brute(solver.beam_search("p", board, beams=10_000, keep=10_000, window=4), _brute(solver, board))
+
+
+def test_a_margin_drops_candidates_far_behind_the_best_and_only_those(memory):
+    solver, _ = memory
+    board = Board.from_answer("ABC AB")
+    wide = solver.beam_search("p", board, beams=10_000, keep=10_000)
+    tight = solver.beam_search("p", board, beams=10_000, keep=10_000, margin=2.0)
+    assert 0 < len(tight.paths) < len(wide.paths)
+    assert tight.paths[0].text == wide.paths[0].text
+    assert solver.beam_search("p", board, beams=10_000, keep=10_000, margin=1e9).paths == wide.paths or \
+        [p.text for p in solver.beam_search("p", board, beams=10_000, keep=10_000, margin=1e9).paths] == \
+        [p.text for p in wide.paths]
+
+
+def test_the_lazy_search_matches_the_cached_one_even_when_beams_prune(memory):
+    solver, _ = memory
+    board = Board.from_answer("ABC AB")
+    solver.lazy_beams = False
+    old = solver.beam_search("p", board, beams=3, keep=100, expand=4)
+    solver.lazy_beams = True
+    new = solver.beam_search("p", board, beams=3, keep=100, expand=4)
+    assert [(p.text, round(p.logprob, 4)) for p in old.paths] == [(p.text, round(p.logprob, 4)) for p in new.paths]
+    assert old.words == new.words
+    assert old.trace[0]["n_live"] == new.trace[0]["n_live"]
+
+
+def test_a_window_needs_the_lazy_search(memory):
+    solver, _ = memory
+    solver.lazy_beams = False
+    with pytest.raises(ValueError, match="lazy"):
+        solver.beam_search("p", Board.from_answer("ABC AB"), window=2)
