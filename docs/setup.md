@@ -72,6 +72,11 @@ instruct-tuned model will try to talk to you instead.
 | `Qwen/Qwen2.5-7B` | ~15 GB | clearly better, needs ~30 GB of RAM in float32 |
 | `meta-llama/Llama-3.2-1B` | ~2.5 GB | works, but **gated**: see below |
 
+The solver also loads a second, smaller **draft model** (`config.DRAFT_MODEL`, default
+`Qwen/Qwen2.5-0.5B`, ~1 GB) that does the beam search while `MODEL` only scores what it finds. It is fetched
+the first time it is needed and costs the memory of both models; set `DRAFT_MODEL = None` to leave it out. It
+must use the same tokenizer as `MODEL` (the same family), and it is skipped when it is the same model.
+
 Change `MODEL` in `config.py`. Nothing else needs changing — the vocabulary scan that works out
 which tokens can appear inside an answer runs per model at load time.
 

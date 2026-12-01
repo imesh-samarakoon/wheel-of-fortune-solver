@@ -47,13 +47,14 @@ MODEL = "Qwen/Qwen2.5-1.5B"
 # None = CUDA if you have it, else Apple Silicon ("mps"), else CPU. Force it with "cpu"/"cuda"/"mps".
 DEVICE = None
 
-# Numeric precision of the model: None = float32 on a CPU or a Mac's GPU ("mps"), the model's own
-# on CUDA; or "float16" / "bfloat16" / "float32". Half precision moves half as many bytes per weight
-# and per cached key, and a GPU multiplies it faster, so it is the first thing to try for speed on a
-# Mac. The price is the log-probabilities: they move by ~1e-2 instead of ~1e-5, which is far below
-# what separates two answers but is not nothing. "bfloat16" needs a recent macOS and chip;
-# "float16" runs on any Apple GPU. Check the game results against float32 before keeping it.
-DTYPE = None
+# Numeric precision of the model: "float16" (the default here), "bfloat16", "float32", or None = float32 on
+# a CPU or a Mac's GPU ("mps") and the model's own on CUDA. Half precision moves half as many bytes per
+# weight and per cached key, and a GPU multiplies it faster. The price is the log-probabilities: on the
+# 0.5B and 1.5B models float16 moved an answer's log P by up to ~0.05-0.07 nats (the same top answer and
+# the same top ten) and bfloat16 by up to ~0.6, so float16 is the one to use; "bfloat16" also needs a recent
+# macOS and chip. If a model ever produces nan with float16 (it overflows its range), use "float32".
+# On a plain CPU half precision is no faster and can be slower than float32; this default is for a GPU.
+DTYPE = "float16"
 
 # How many prompts' KV caches the model keeps. A turn asks the model for the same prompt several
 # times — the beam search, the fill pass, every answer carried from last turn — and each of those
@@ -147,7 +148,7 @@ BEAM_MARGIN = None
 # search is ~20 passes one after the other, the scoring is one batched pass. None = off. It must share
 # MODEL's tokenizer (same model family, e.g. "Qwen/Qwen2.5-0.5B" for the 1.5B). The probabilities in the
 # game are still MODEL's; what changes is which answers it gets to score. Costs the memory of both.
-DRAFT_MODEL = None
+DRAFT_MODEL = "Qwen/Qwen2.5-0.5B"
 # How many beams / finished answers the draft keeps. None = BEAMS / KEEP. The draft is cheap, so these
 # can be wider than BEAMS and KEEP: scoring finalists is the cheap part of the main model's work.
 DRAFT_BEAMS = None
@@ -157,7 +158,7 @@ DRAFT_KEEP = None
 # this much probability: just re-score last turn's best answers (CARRY of them) and fill. None = always
 # search. 0.9 = skip when the solver was 90% sure and nothing has ruled that answer out. Nothing new can be found
 # on a skipped turn, so a wrong early favourite can stick: the game results have to say whether that happens.
-SKIP_SEARCH_ABOVE = None
+SKIP_SEARCH_ABOVE = 0.9
 
 # Write answers only in ANSWER_STYLE. Leave this as is. Set to None and, once letters are showing,
 # the model copies the board line in capitals ("ZEEPING THE ZAIN THING") because copying is so
@@ -363,7 +364,7 @@ def _load_draft(quiet: bool = False):
     from wof import term
     from wof.search import LLMSolver
 
-    if not DRAFT_MODEL:
+    if not DRAFT_MODEL or DRAFT_MODEL == MODEL:  # a draft that is the main model would only load it twice
         return None
     with term.spinner(f"loading the draft model {DRAFT_MODEL}") if not quiet else nullcontext():
         draft = LLMSolver(DRAFT_MODEL, device=DEVICE, quiet=True, **_dtype_kw())
@@ -793,6 +794,13 @@ def check_setup() -> list[Gap]:
             gaps.append(Gap("model", f"{MODEL} isn't downloaded: the first run stops and fetches "
                                      f"it ({_size_hint()}), which is fine if you don't mind waiting.",
                             download_model if all(have.values()) else None))
+
+    if DRAFT_MODEL and DRAFT_MODEL != MODEL:  # not a gap: it is simply fetched the first time it is loaded
+        with term.step("draft model", width=LABEL) as s:
+            if _cached_model(DRAFT_MODEL):
+                s.ok(DRAFT_MODEL, "already downloaded")
+            else:
+                s.warn(DRAFT_MODEL, f"not downloaded ({_size_hint(DRAFT_MODEL)}); fetched automatically on first use")
 
     with term.step("answer judge", width=LABEL) as s:
         env = judge_mod.API_KEY_ENV

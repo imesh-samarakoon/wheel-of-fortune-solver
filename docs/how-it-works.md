@@ -304,7 +304,10 @@ before it.
 With the clock honest on a GPU (above), a 25-puzzle run on an Apple-silicon laptop put 68-85% of every
 turn inside `forward`: 3.4 s of beam search and 1.0 s of fill. Nothing outside the model was left to
 shave, so everything below is about how much the model is asked to do, and each one is a `config.py`
-setting that can be flipped back (`play.py --set NAME=VALUE` for one run).
+setting that can be flipped back (`play.py --set NAME=VALUE` for one run). **On by default:** the frontier-only
+search, `DTYPE = "float16"`, `DRAFT_MODEL = "Qwen/Qwen2.5-0.5B"` and `SKIP_SEARCH_ABOVE = 0.9`. To get the
+solver as it was before any of them, `--set DTYPE=None --set DRAFT_MODEL=None --set SKIP_SEARCH_ABOVE=None
+--set LAZY_BEAMS=False`.
 
 **Frontier-only beam search (`LAZY_BEAMS`, on).** The first search put a partial answer through the model
 the moment it was created, in one batch with everything alive: the ~16 being extended, ~16 per position
@@ -319,9 +322,10 @@ board used to be finished the moment it appeared, so the `BEAMS` cap at the last
 every step and one search could finish more answers than it has beams, which is why `KEEP = 64` is worth
 having next to `BEAMS = 16`. The new search finishes them the next pass to keep that.
 
-**Half precision (`DTYPE`).** `"float16"` or `"bfloat16"`: half the bytes per weight and per cached key, and
-a faster multiply on a GPU. Log-probabilities move by ~1e-2 instead of ~1e-5; the game results say whether
-that matters.
+**Half precision (`DTYPE`, `"float16"`).** Half the bytes per weight and per cached key, and a faster multiply
+on a GPU. Measured on the 0.5B model over two puzzles (CPU): the same top answer, the same top ten, no `nan`,
+and an answer's log P off by up to 0.05-0.07 nats; `"bfloat16"` was off by up to 0.6 and lost an answer from
+the beam, so it is not the default. On a plain CPU half precision is no faster, so this setting is for a GPU.
 
 **A draft model (`DRAFT_MODEL`).** The search is ~20 passes one after the other; scoring is one batched pass.
 So let a smaller model of the same family (`Qwen/Qwen2.5-0.5B` for the 1.5B) do the search, wider and

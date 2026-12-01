@@ -341,6 +341,9 @@ def test_load_model_spins_and_leaves_one_line_saying_what_it_loaded(monkeypatch,
     """The wait the loading icon exists for. A stub model, so no weights are touched."""
     from wof import search
 
+    monkeypatch.setattr(config, "DTYPE", None)  # (the speed settings have their own tests below)
+    monkeypatch.setattr(config, "DRAFT_MODEL", None)
+
     class StubLLM:
         model_name = "stub/model"
         device = "cpu"
@@ -363,6 +366,9 @@ def test_load_model_spins_and_leaves_one_line_saying_what_it_loaded(monkeypatch,
 def test_load_model_minimal_leaves_no_line_and_passes_quiet_to_the_solver(monkeypatch, capsys):
     """``verbose=False`` (``play.py``'s default): no result line, and the solver loads quietly."""
     from wof import search, term
+
+    monkeypatch.setattr(config, "DTYPE", None)
+    monkeypatch.setattr(config, "DRAFT_MODEL", None)
 
     class StubLLM:
         model_name = "stub/model"
@@ -428,3 +434,45 @@ def test_override_sets_a_setting_from_a_name_value_string(monkeypatch):
 def test_override_refuses_what_is_not_a_setting(bad):
     with pytest.raises(ValueError, match="NAME=VALUE"):
         config.override(bad)
+
+
+def _recording_llm(loaded):
+    class StubLLM:
+        model_name, device, token_text, end_ids = "stub/model", "cpu", {0: "x"}, [0]
+
+        def __init__(self, model, device=None, quiet=False, dtype=None):
+            self.model, self.dtype, self.draft = model, dtype, None
+            loaded.append((model, dtype))
+
+    return StubLLM
+
+
+def test_the_default_speed_settings_are_half_precision_a_draft_model_and_skipping(monkeypatch):
+    assert config.DTYPE == "float16"
+    assert config.DRAFT_MODEL == "Qwen/Qwen2.5-0.5B"
+    assert config.SKIP_SEARCH_ABOVE == 0.9
+
+
+def test_load_model_gives_the_main_and_the_draft_model_the_same_precision(monkeypatch):
+    from wof import search
+
+    loaded = []
+    monkeypatch.setattr(search, "LLMSolver", _recording_llm(loaded))
+    monkeypatch.setattr(config, "MODEL", "Qwen/Qwen2.5-1.5B")
+    monkeypatch.setattr(config, "DRAFT_MODEL", "Qwen/Qwen2.5-0.5B")
+    monkeypatch.setattr(config, "DTYPE", "float16")
+    solver = config.load_model(quiet=True, verbose=False)
+    assert loaded == [("Qwen/Qwen2.5-1.5B", "float16"), ("Qwen/Qwen2.5-0.5B", "float16")]
+    assert solver.draft.model == "Qwen/Qwen2.5-0.5B"
+
+
+def test_there_is_no_draft_when_it_is_off_or_is_the_main_model_itself(monkeypatch):
+    from wof import search
+
+    for draft in (None, "", "Qwen/Qwen2.5-1.5B"):
+        loaded = []
+        monkeypatch.setattr(search, "LLMSolver", _recording_llm(loaded))
+        monkeypatch.setattr(config, "MODEL", "Qwen/Qwen2.5-1.5B")
+        monkeypatch.setattr(config, "DRAFT_MODEL", draft)
+        assert config.load_model(quiet=True, verbose=False).draft is None
+        assert len(loaded) == 1
