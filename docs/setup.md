@@ -59,6 +59,14 @@ What happens on that first run:
 - into `~/.cache/huggingface/` (override with the `HF_HOME` environment variable),
 - once. Every later run loads it from there, offline.
 
+**Every run also reads the model from disk into memory**, which is the wait before the first turn. The
+model lives in the memory of the Python process, so when `play.py` exits it is gone and the next run reads
+it again; nothing keeps it loaded in between. It takes about as much memory as the download (~3 GB for the
+1.5B at the default `float16`; twice that at `float32`), plus the same again for the draft model. On a Mac
+that is the machine's unified memory, shared by the CPU and GPU, so it counts against the RAM everything
+else is using; on an NVIDIA card it goes into the card's own memory. To pay the wait once for many puzzles,
+play them in one run (`--batch`).
+
 ### Choosing a model
 
 Any **base** causal language model works. Use a base model, not an `-Instruct` or chat one: the

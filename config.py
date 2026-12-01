@@ -328,14 +328,15 @@ def load_model(quiet: bool = False, verbose: bool = True):
     loaded, where it runs, and how many of its tokens can end up in an answer. ``verbose=False``
     (``play.py``'s default) trims that to just the model and device, with no line left at all once
     it's done, and hides the libraries' own progress bar and log noise in favor of the one number
-    that matters before the wait: the total size of the weights being read, in GB. ``quiet=True``
+    that matters before the wait: the size of the weights being read from disk into memory, in GB
+    (the model lives in this process's memory, so it is read again on every run). ``quiet=True``
     is for a caller that prints its own progress instead (overrides ``verbose``).
     """
     from wof import term
     from wof.search import LLMSolver
 
     if verbose:
-        with term.step(f"loading {MODEL}", quiet=quiet) as s:
+        with term.step(f"loading {MODEL} into memory", quiet=quiet) as s:
             solver = LLMSolver(MODEL, device=DEVICE, **_dtype_kw())
             solver.prompt_cache = PROMPT_CACHE
             solver.lazy_beams = LAZY_BEAMS
@@ -346,7 +347,7 @@ def load_model(quiet: bool = False, verbose: bool = True):
         return solver
 
     size = _downloaded_size_gb(MODEL)
-    label = f"loading {MODEL}" + (f"  ({size:.1f} GB)" if size else "")
+    label = f"loading {MODEL} into memory" + (f"  ({size:.1f} GB of weights)" if size else "")
     with term.spinner(label) if not quiet else nullcontext():
         solver = LLMSolver(MODEL, device=DEVICE, quiet=True, **_dtype_kw())
         solver.prompt_cache = PROMPT_CACHE
@@ -367,7 +368,7 @@ def _load_draft(quiet: bool = False):
 
     if not DRAFT_MODEL or DRAFT_MODEL == MODEL:  # a draft that is the main model would only load it twice
         return None
-    with term.spinner(f"loading the draft model {DRAFT_MODEL}") if not quiet else nullcontext():
+    with term.spinner(f"loading the draft model {DRAFT_MODEL} into memory") if not quiet else nullcontext():
         draft = LLMSolver(DRAFT_MODEL, device=DEVICE, quiet=True, **_dtype_kw())
     draft.prompt_cache = PROMPT_CACHE
     draft.lazy_beams = LAZY_BEAMS

@@ -395,7 +395,7 @@ def test_load_model_minimal_leaves_no_line_and_passes_quiet_to_the_solver(monkey
     solver = config.load_model(verbose=False)
     assert (solver.model, solver.asked_device, solver.quiet) == (config.MODEL, config.DEVICE, True)
     assert solver.prompt_cache == config.PROMPT_CACHE
-    assert labels == [f"loading {config.MODEL}  (3.1 GB)"]
+    assert labels == [f"loading {config.MODEL} into memory  (3.1 GB of weights)"]
     assert capsys.readouterr().out == ""  # the line it used to leave is --verbose's job now
 
     labels.clear()
