@@ -323,9 +323,9 @@ every step and one search could finish more answers than it has beams, which is 
 having next to `BEAMS = 16`. The new search finishes them the next pass to keep that.
 
 **Half precision (`DTYPE`, `"float16"`).** Half the bytes per weight and per cached key, and a faster multiply
-on a GPU. Measured on the 0.5B model over two puzzles (CPU): the same top answer, the same top ten, no `nan`,
-and an answer's log P off by up to 0.05-0.07 nats; `"bfloat16"` was off by up to 0.6 and lost an answer from
-the beam, so it is not the default. On a plain CPU half precision is no faster, so this setting is for a GPU.
+on a GPU. Measured on the 0.5B and 1.5B models over two puzzles (CPU): the same top answer, the same top ten,
+no `nan`, and an answer's log P off by up to 0.04-0.07 nats. `"bfloat16"` was off by up to 0.6 (0.5B) and 9-18
+(1.5B) and lost answers from the beam, so it is not the default. On a plain CPU half precision is no faster, so this setting is for a GPU.
 
 **A draft model (`DRAFT_MODEL`).** The search is ~20 passes one after the other; scoring is one batched pass.
 So let a smaller model of the same family (`Qwen/Qwen2.5-0.5B` for the 1.5B) do the search, wider and

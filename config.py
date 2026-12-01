@@ -50,9 +50,10 @@ DEVICE = None
 # Numeric precision of the model: "float16" (the default here), "bfloat16", "float32", or None = float32 on
 # a CPU or a Mac's GPU ("mps") and the model's own on CUDA. Half precision moves half as many bytes per
 # weight and per cached key, and a GPU multiplies it faster. The price is the log-probabilities: on the
-# 0.5B and 1.5B models float16 moved an answer's log P by up to ~0.05-0.07 nats (the same top answer and
-# the same top ten) and bfloat16 by up to ~0.6, so float16 is the one to use; "bfloat16" also needs a recent
-# macOS and chip. If a model ever produces nan with float16 (it overflows its range), use "float32".
+# 0.5B and 1.5B models float16 moved an answer's log P by up to ~0.04-0.07 nats (the same top answer, the
+# same top ten, no nan), while bfloat16 moved it by up to ~0.6 (0.5B) and 9-18 (1.5B) and lost answers from
+# the beam, so float16 is the one to use; "bfloat16" also needs a recent macOS and chip. If a model ever
+# produces nan with float16 (it overflows its range), use "float32".
 # On a plain CPU half precision is no faster and can be slower than float32; this default is for a GPU.
 DTYPE = "float16"
 
