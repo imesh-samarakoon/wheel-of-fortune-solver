@@ -59,6 +59,14 @@ What happens on that first run:
 - into `~/.cache/huggingface/` (override with the `HF_HOME` environment variable),
 - once. Every later run loads it from there, offline.
 
+**Every run also reads the model from disk into memory**, which is the wait before the first turn. The
+model lives in the memory of the Python process, so when `play.py` exits it is gone and the next run reads
+it again; nothing keeps it loaded in between. It takes about as much memory as the download (~3 GB for the
+1.5B at the default `float16`; twice that at `float32`), plus the same again for the draft model. On a Mac
+that is the machine's unified memory, shared by the CPU and GPU, so it counts against the RAM everything
+else is using; on an NVIDIA card it goes into the card's own memory. To pay the wait once for many puzzles,
+play them in one run (`--batch`).
+
 ### Choosing a model
 
 Any **base** causal language model works. Use a base model, not an `-Instruct` or chat one: the
@@ -71,6 +79,11 @@ instruct-tuned model will try to talk to you instead.
 | `Qwen/Qwen2.5-1.5B` | ~3 GB | the default: the smallest one that solves real puzzles |
 | `Qwen/Qwen2.5-7B` | ~15 GB | clearly better, needs ~30 GB of RAM in float32 |
 | `meta-llama/Llama-3.2-1B` | ~2.5 GB | works, but **gated**: see below |
+
+The solver also loads a second, smaller **draft model** (`config.DRAFT_MODEL`, default
+`Qwen/Qwen2.5-0.5B`, ~1 GB) that does the beam search while `MODEL` only scores what it finds. It is fetched
+the first time it is needed and costs the memory of both models; set `DRAFT_MODEL = None` to leave it out. It
+must use the same tokenizer as `MODEL` (the same family), and it is skipped when it is the same model.
 
 Change `MODEL` in `config.py`. Nothing else needs changing — the vocabulary scan that works out
 which tokens can appear inside an answer runs per model at load time.

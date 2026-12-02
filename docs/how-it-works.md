@@ -129,6 +129,10 @@ question explaining the wordplay (`judge.CATEGORY_RULES`), and Same Name answers
 first — `"STRAWBERRY & PAPER JAM"` becomes `"Strawberry Jam"` + `"Paper Jam"`, each asked about
 separately, because the judge rated `"Strawberry & Paper Fan"` as real as the truth.
 
+The judge can also be limited to some categories: `JUDGE_CATEGORIES = ["BEFORE & AFTER"]` asks it about
+Before & After puzzles only and plays every other puzzle as if it were off (no questions asked, none
+paid for). The default, `None`, asks about every category.
+
 The judge is **optional**. Everything works without it; the solver is simply more willing to believe
 a confident-looking piece of nonsense.
 
@@ -205,6 +209,14 @@ total, how many times it ran, how much of that was *not* in the steps below it (
 it did (forward passes, batch rows, answers scored, words tried). Every forward pass in the codebase
 goes through one method, so the model's own time is separable from the Python around it everywhere it
 happens. `show.print_timing` is the report; `turn.info["timing"]` is one turn's own tree.
+
+One caveat if you run on a GPU (CUDA, or a Mac's `mps`): those run asynchronously, so a stopwatch
+around a model call only sees the call being *queued*, and the seconds land on the next step that
+reads a number back (the beam search's candidate loop, the fill pass's score reading). With timing on
+the solver now waits for the device at the end of every model call and cache copy (`LLMSolver._sync`),
+so each step owns its own time. Timing-off runs don't wait, so a timed run is slightly slower than an
+untimed one: read the report for where the seconds go, not for the total. Reports taken before this
+on a GPU put the model's time under the wrong names.
 
 Below is the baseline it produced, with the defaults (`Qwen/Qwen2.5-1.5B`, float32, 16 beams,
 `EXPAND = 64`, fill on, no judge key, the true answer also scored each turn) on an ordinary 4-core
@@ -290,6 +302,57 @@ a kept cache against a rebuilt one finds the same 64 answers in the same order, 
 difference in any answer's log P being 2.6e-05: the same tokens through differently shaped matmuls.
 `config.PROMPT_CACHE = 0` restores the old path exactly, for anyone reproducing numbers measured
 before it.
+
+### The next round: cut the model's own time
+
+With the clock honest on a GPU (above), a 25-puzzle run on an Apple-silicon laptop put 68-85% of every
+turn inside `forward`: 3.4 s of beam search and 1.0 s of fill. Nothing outside the model was left to
+shave, so everything below is about how much the model is asked to do, and each one is a `config.py`
+setting that can be flipped back (`play.py --set NAME=VALUE` for one run). **On by default:** the frontier-only
+search, `DTYPE = "float16"`, `DRAFT_MODEL = "Qwen/Qwen2.5-0.5B"` and `SKIP_SEARCH_ABOVE = 0.9`. To get the
+solver as it was before any of them, `--set DTYPE=None --set DRAFT_MODEL=None --set SKIP_SEARCH_ABOVE=None
+--set LAZY_BEAMS=False`.
+
+**Frontier-only beam search (`LAZY_BEAMS`, on).** The first search put a partial answer through the model
+the moment it was created, in one batch with everything alive: the ~16 being extended, ~16 per position
+ahead of them that were only waiting (fed a masked padding token), and answers a better arrival at their
+position would push out before they were ever extended. Now a candidate is just `(parent, token, score)`
+until its position is the one being extended, and only then does it run: one token on its parent's cached
+keys and values. A pass is at most `BEAMS` rows, nothing runs that gets pruned first, and there is no
+cache reordering and no padding rows. The answers are the same ones in the same order (checked against the
+old search on four puzzles; scores differ by ~5e-5, float rounding from the different batch shapes), and on a
+CPU with the 0.5B model it was 1.5-1.9x faster. One subtlety found by a test: an answer that fills the
+board used to be finished the moment it appeared, so the `BEAMS` cap at the last position started over
+every step and one search could finish more answers than it has beams, which is why `KEEP = 64` is worth
+having next to `BEAMS = 16`. The new search finishes them the next pass to keep that.
+
+**Half precision (`DTYPE`, `"float16"`).** Half the bytes per weight and per cached key, and a faster multiply
+on a GPU. Measured on the 0.5B and 1.5B models over two puzzles (CPU): the same top answer, the same top ten,
+no `nan`, and an answer's log P off by up to 0.04-0.07 nats. `"bfloat16"` was off by up to 0.6 (0.5B) and 9-18
+(1.5B) and lost answers from the beam, so it is not the default. On a plain CPU half precision is no faster, so this setting is for a GPU.
+
+**A draft model (`DRAFT_MODEL`).** The search is ~20 passes one after the other; scoring is one batched pass.
+So let a smaller model of the same family (`Qwen/Qwen2.5-0.5B` for the 1.5B) do the search, wider and
+cheaper, and have the main model score the draft's finalists whole. Every probability in the posterior is
+still the main model's own; what changes is which answers it gets to score.
+
+**Skipping the search (`SKIP_SEARCH_ABOVE`).** When last turn's top answer still fits the board and held at
+least this much probability, re-score last turn's best answers and fill, and don't search. Nothing new can
+be found on such a turn, which is the risk.
+
+**Things that were tried and did not pay.**
+
+- *`BEAM_WINDOW`* (extend several positions per pass, to need fewer passes). It needs no fewer: a
+  one-character token always lands on the next position, so each pass makes work for the one after it, and
+  the number of passes is the longest chain of tokens among the kept answers, not the board length over the
+  window. Measured on `A WISH COME TRUE` and `BURT LANCASTER` (0.5B, CPU): windows of 3, 8 and 100 took
+  17/17/17 and 14/14/14 passes against 17 and 15, with up to 12x the rows per pass, and were 1.5-3x slower.
+- *`BEAM_MARGIN`* (drop candidates far behind the best at their position). With `BEAMS` already capping a
+  pass at 16 rows it saves almost nothing, and it loses answers: a margin of 4 nats kept 23 of the 59
+  answers the plain search found on the first puzzle.
+- *A custom shared-prompt attention.* The search used to copy every row's view of the prompt's keys and
+  values each step. Frontier-only search cuts the rows 4-6x, which cuts that copy by the same factor, and the
+  rest would mean replacing `transformers`' attention function for a single-digit-percent gain.
 
 ## 10. What this is not
 

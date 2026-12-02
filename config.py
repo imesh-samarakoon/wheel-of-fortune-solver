@@ -47,6 +47,16 @@ MODEL = "Qwen/Qwen2.5-1.5B"
 # None = CUDA if you have it, else Apple Silicon ("mps"), else CPU. Force it with "cpu"/"cuda"/"mps".
 DEVICE = None
 
+# Numeric precision of the model: "float16" (the default here), "bfloat16", "float32", or None = float32 on
+# a CPU or a Mac's GPU ("mps") and the model's own on CUDA. Half precision moves half as many bytes per
+# weight and per cached key, and a GPU multiplies it faster. The price is the log-probabilities: on the
+# 0.5B and 1.5B models float16 moved an answer's log P by up to ~0.04-0.07 nats (the same top answer, the
+# same top ten, no nan), while bfloat16 moved it by up to ~0.6 (0.5B) and 9-18 (1.5B) and lost answers from
+# the beam, so float16 is the one to use; "bfloat16" also needs a recent macOS and chip. If a model ever
+# produces nan with float16 (it overflows its range), use "float32".
+# On a plain CPU half precision is no faster and can be slower than float32; this default is for a GPU.
+DTYPE = "float16"
+
 # How many prompts' KV caches the model keeps. A turn asks the model for the same prompt several
 # times — the beam search, the fill pass, every answer carried from last turn — and each of those
 # used to put the whole prompt through the model again: measured at 1.8 s a time with the 1.5B model
@@ -118,6 +128,39 @@ MAX_PER_FIRST_WORD = None
 # Finished answers to keep from one search.
 KEEP = 64
 
+# Run a partial answer through the model only once it is the one being extended, instead of the moment
+# it is created (wof/search.py ``_beam_search_lazy``). A pass is then at most BEAMS rows, not every
+# answer alive, and nothing is run that gets pruned before its turn. Same answers (same scores up to
+# float rounding); False = the first implementation, for comparing against.
+LAZY_BEAMS = True
+
+# Extend this many board positions in one pass (needs LAZY_BEAMS). 1 = the exact position-synchronous
+# search. More = fewer passes IN PRINCIPLE, but a one-character token always lands on the next
+# position, so on real puzzles the passes barely fall while more rows are wasted: left at 1 unless you
+# are measuring it. It changes which answers are found, so check the game results.
+BEAM_WINDOW = 1
+
+# Drop a partial answer more than this many nats (log-probability) behind the best one at its position.
+# None = keep BEAMS at every position regardless. Fewer rows per pass once a few answers dominate; it
+# can lose answers the plain search finds. 4 means "e^-4 = 2% as likely as the best". (Needs LAZY_BEAMS.)
+BEAM_MARGIN = None
+
+# A second, smaller model that does the beam search while MODEL only scores what it finds: the
+# search is ~20 passes one after the other, the scoring is one batched pass. None = off. It must share
+# MODEL's tokenizer (same model family, e.g. "Qwen/Qwen2.5-0.5B" for the 1.5B). The probabilities in the
+# game are still MODEL's; what changes is which answers it gets to score. Costs the memory of both.
+DRAFT_MODEL = "Qwen/Qwen2.5-0.5B"
+# How many beams / finished answers the draft keeps. None = BEAMS / KEEP. The draft is cheap, so these
+# can be wider than BEAMS and KEEP: scoring finalists is the cheap part of the main model's work.
+DRAFT_BEAMS = None
+DRAFT_KEEP = None
+
+# Skip the beam search on a turn when last turn's top answer still fits the board and held at least
+# this much probability: just re-score last turn's best answers (CARRY of them) and fill. None = always
+# search. 0.9 = skip when the solver was 90% sure and nothing has ruled that answer out. Nothing new can be found
+# on a skipped turn, so a wrong early favourite can stick: the game results have to say whether that happens.
+SKIP_SEARCH_ABOVE = 0.9
+
 # Write answers only in ANSWER_STYLE. Leave this as is. Set to None and, once letters are showing,
 # the model copies the board line in capitals ("ZEEPING THE ZAIN THING") because copying is so
 # cheap for it — those junk answers then crowd the real ones out of the beams.
@@ -169,6 +212,12 @@ FILL_CONTEXTS = 1
 # Raise it to make filling fire later and less often (early on the candidates are mostly junk
 # anyway, so a fill there rarely pays for itself); 0 = fill on every turn it can.
 FILL_MIN_CONFIDENCE = 0.8
+# Fills scored per model pass. Only speed: the scores are the same at any size (up to float rounding).
+# Each pass copies the prompt's cache and reads the model's scores back once, so on a GPU (CUDA or a
+# Mac's "mps") bigger batches mean fewer of those round trips, at the price of memory for the pass's
+# scores (~150k numbers per token per fill). The older default, 32, was picked on a laptop CPU; 64 is
+# a guess for a GPU that has not been measured, so time it against 32 with TIMING on before keeping it.
+FILL_BATCH = 64
 
 # Solve instead of calling a letter once the solve signal is at or below this (lower = surer).
 # Roughly: 0.01 means the top answer is ~89% likely, 0.005 ~95%. None = never guess, just keep
@@ -202,6 +251,14 @@ GAME_SAMPLES = 0
 # Off by default, since it needs that key; turn it on once you have one.
 USE_JUDGE = False
 
+# Which puzzle categories the judge is asked about. None = every category. A list (or one name)
+# restricts it to those categories, matched on the puzzle's category case-insensitively; every other
+# puzzle is played as if USE_JUDGE were off, and no judge questions are asked or paid for. The
+# wordplay categories are where it earns its keep, because there the model's own probabilities are
+# least able to tell a real answer from board-fitting junk: JUDGE_CATEGORIES = ["BEFORE & AFTER"]
+# uses it for Before & After puzzles only (their category names are in data/puzzles.json).
+JUDGE_CATEGORIES = None
+
 # The judge model, pinned on purpose: "jev-latest" moves with every release, which would quietly
 # shift your results.
 JUDGE_MODEL = "jev-1.14.0"
@@ -230,7 +287,13 @@ JUDGE_REAL_RATE = None
 #
 # The number to beat is the show's: a contestant calls a letter in about 3-5 seconds. Nothing can
 # be optimized before it is measured, and "it must be the model" is a guess until the report says
-# so. Timing costs about a microsecond per step, i.e. nothing it could distort.
+# so. Timing costs about a microsecond per step, i.e. nothing it could distort -- except on a GPU
+# (CUDA, or a Mac's "mps"), which runs asynchronously: a model call returns once its work is queued,
+# so with no stopwatch help its seconds would be billed to whatever step next reads a number back.
+# So with TIMING on, the solver waits for the GPU at the end of each model call and each cache copy
+# (`LLMSolver._sync`), which makes every step's time its own. That wait stops the CPU from queueing the next
+# step's work while the GPU is busy, so a timed run is a little slower than an untimed one: use it to
+# see WHERE the seconds go, and compare total speed with TIMING off.
 #
 # Off by default: it is for working on speed, not for watching a puzzle being solved. On, every turn
 # also says how long it and its slower steps took, and each game ends with the full breakdown.
@@ -273,27 +336,51 @@ def load_model(quiet: bool = False, verbose: bool = True):
     loaded, where it runs, and how many of its tokens can end up in an answer. ``verbose=False``
     (``play.py``'s default) trims that to just the model and device, with no line left at all once
     it's done, and hides the libraries' own progress bar and log noise in favor of the one number
-    that matters before the wait: the total size of the weights being read, in GB. ``quiet=True``
+    that matters before the wait: the size of the weights being read from disk into memory, in GB
+    (the model lives in this process's memory, so it is read again on every run). ``quiet=True``
     is for a caller that prints its own progress instead (overrides ``verbose``).
     """
     from wof import term
     from wof.search import LLMSolver
 
     if verbose:
-        with term.step(f"loading {MODEL}", quiet=quiet) as s:
-            solver = LLMSolver(MODEL, device=DEVICE)
+        with term.step(f"loading {MODEL} into memory", quiet=quiet) as s:
+            solver = LLMSolver(MODEL, device=DEVICE, **_dtype_kw())
             solver.prompt_cache = PROMPT_CACHE
-            s.label = f"{solver.model_name} on {solver.device}"
+            solver.lazy_beams = LAZY_BEAMS
+            s.label = f"{solver.model_name} on {solver.device}" + (f" ({DTYPE})" if DTYPE else "")
             s.ok(f"{len(solver.token_text):,} of its tokens can appear inside an answer, "
                  f"{len(solver.end_ids)} can end one")
+        solver.draft = _load_draft(quiet)
         return solver
 
     size = _downloaded_size_gb(MODEL)
-    label = f"loading {MODEL}" + (f"  ({size:.1f} GB)" if size else "")
+    label = f"loading {MODEL} into memory" + (f"  ({size:.1f} GB of weights)" if size else "")
     with term.spinner(label) if not quiet else nullcontext():
-        solver = LLMSolver(MODEL, device=DEVICE, quiet=True)
+        solver = LLMSolver(MODEL, device=DEVICE, quiet=True, **_dtype_kw())
         solver.prompt_cache = PROMPT_CACHE
+        solver.lazy_beams = LAZY_BEAMS
+    solver.draft = _load_draft(quiet)
     return solver
+
+
+def _dtype_kw() -> dict:
+    """``dtype=DTYPE`` for ``LLMSolver``, or nothing at all when ``DTYPE`` is ``None`` (its own default)."""
+    return {"dtype": DTYPE} if DTYPE else {}
+
+
+def _load_draft(quiet: bool = False):
+    """The draft model (``DRAFT_MODEL``), loaded the same way as the main one, or ``None`` if there isn't one."""
+    from wof import term
+    from wof.search import LLMSolver
+
+    if not DRAFT_MODEL or DRAFT_MODEL == MODEL:  # a draft that is the main model would only load it twice
+        return None
+    with term.spinner(f"loading the draft model {DRAFT_MODEL} into memory") if not quiet else nullcontext():
+        draft = LLMSolver(DRAFT_MODEL, device=DEVICE, quiet=True, **_dtype_kw())
+    draft.prompt_cache = PROMPT_CACHE
+    draft.lazy_beams = LAZY_BEAMS
+    return draft
 
 
 def make_judge(quiet: bool = False):
@@ -341,20 +428,34 @@ def fill_vocab(pool):
     return build_vocab(pool, FILL_WORDS_FILE)
 
 
+def judge_applies(category: str) -> bool:
+    """Is the answer judge asked about puzzles of this category? (``JUDGE_CATEGORIES``; ``None`` = all)"""
+    if JUDGE_CATEGORIES is None:
+        return True
+    names = [JUDGE_CATEGORIES] if isinstance(JUDGE_CATEGORIES, str) else JUDGE_CATEGORIES
+    return category.strip().upper() in {str(n).strip().upper() for n in names}
+
+
 def turn_solver(solver, puzzle, examples, *, judge=None, vocab=None, truth: str | None = None):
     """An ``LLMTurnSolver`` wired up from this file: what ``play_letters`` calls each turn.
 
     ``truth``: the real answer, scored directly each turn so you can see how likely the model
     rates it even when the search misses it. It never changes a call.
+
+    ``judge`` is only used for a puzzle whose category ``JUDGE_CATEGORIES`` allows; for any other
+    it is dropped here, so the game is played without one.
     """
     from wof.calling import LLMTurnSolver
+
+    if judge is not None and not judge_applies(puzzle.clue.category):
+        judge = None
 
     fill = None
     if FILL_SLOTS:
         if vocab is None:
             raise ValueError("FILL_SLOTS is on, so turn_solver needs vocab=config.fill_vocab(examples_pool)")
         fill = dict(vocab=vocab, min_confidence=FILL_MIN_CONFIDENCE, max_words=FILL_MAX_WORDS,
-                    contexts=FILL_CONTEXTS, keep=8, max_slots=1, refill="changed", batch=32)
+                    contexts=FILL_CONTEXTS, keep=8, max_slots=1, refill="changed", batch=FILL_BATCH)
     return LLMTurnSolver(
         solver, puzzle.clue, examples,
         beams=BEAMS, keep=KEEP, max_per_first_word=MAX_PER_FIRST_WORD, expand=EXPAND, case=CASE,
@@ -362,6 +463,8 @@ def turn_solver(solver, puzzle, examples, *, judge=None, vocab=None, truth: str 
         example_reveal=EXAMPLE_REVEAL, show_called=SHOW_CALLED, carry=CARRY, fill_slots=fill,
         truth=truth, judge=judge, judge_weight=JUDGE_WEIGHT, judge_prior_unknown=JUDGE_PRIOR_UNKNOWN,
         judge_real_rate=JUDGE_REAL_RATE,
+        window=BEAM_WINDOW, margin=BEAM_MARGIN, draft_beams=DRAFT_BEAMS, draft_keep=DRAFT_KEEP,
+        skip_search_above=SKIP_SEARCH_ABOVE,
     )
 
 
@@ -633,23 +736,41 @@ LABEL = 22  # the label column, so the setup lines and their marks line up
 
 SETTING_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("the model", "which language model, where it runs, what it keeps between calls",
-     ("MODEL", "DEVICE", "PROMPT_CACHE")),
+     ("MODEL", "DEVICE", "DTYPE", "PROMPT_CACHE")),
     ("the puzzles and the prompt", "what the model reads before this board",
      ("PUZZLES_FILE", "N_EXAMPLES", "SAME_CATEGORY", "ANSWER_STYLE", "SHOW_BOARD",
       "EXAMPLE_REVEAL", "SHOW_CALLED")),
     ("the word search", "how widely it hunts for whole answers that fit the board",
-     ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE")),
+     ("BEAMS", "EXPAND", "MAX_PER_FIRST_WORD", "KEEP", "CASE", "LAZY_BEAMS", "BEAM_WINDOW", "BEAM_MARGIN",
+      "DRAFT_MODEL", "DRAFT_BEAMS", "DRAFT_KEEP", "SKIP_SEARCH_ABOVE")),
     ("filling one word", "trying a word list in the last open board word (wof/slots.py)",
-     ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE")),
+     ("FILL_SLOTS", "FILL_WORDS_FILE", "FILL_MAX_WORDS", "FILL_CONTEXTS", "FILL_MIN_CONFIDENCE", "FILL_BATCH")),
     ("calling a letter", "which letter each turn, and what carries over to the next one",
      ("POLICY", "KIND", "CARRY", "GAME_SAMPLES")),
     ("solving", "how sure it has to be before it guesses the whole answer",
      ("SOLVE_AT", "SOLVE_MIN_TOP", "SOLVE_SIGNAL")),
     ("the answer judge", "a second model's opinion: real English, or board-fitting junk?",
-     ("USE_JUDGE", "JUDGE_MODEL", "JUDGE_WEIGHT", "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE")),
+     ("USE_JUDGE", "JUDGE_CATEGORIES", "JUDGE_MODEL", "JUDGE_WEIGHT", "JUDGE_PRIOR_UNKNOWN", "JUDGE_REAL_RATE")),
     ("timing", "the step stopwatch, and the report at the end of a game",
      ("TIMING", "TIMING_DEPTH", "TIMING_MIN_SECONDS")),
 )
+
+
+def override(item: str) -> None:
+    """Set one setting for this run from ``"NAME=VALUE"`` (``play.py --set``): the value is a Python
+    literal (``4``, ``None``, ``0.9``, ``"float16"``), or a bare word, which is taken as a string."""
+    import ast
+
+    name, sep, text = item.partition("=")
+    name = name.strip().upper()
+    known = {n for _, _, names in SETTING_GROUPS for n in names}
+    if not sep or name not in known:
+        raise ValueError(f"--set wants NAME=VALUE with NAME one of the settings in `python config.py`, got {item!r}")
+    try:
+        value = ast.literal_eval(text.strip())
+    except (ValueError, SyntaxError):
+        value = text.strip()
+    globals()[name] = value
 
 
 def settings() -> dict[str, object]:
@@ -697,6 +818,13 @@ def check_setup() -> list[Gap]:
             gaps.append(Gap("model", f"{MODEL} isn't downloaded: the first run stops and fetches "
                                      f"it ({_size_hint()}), which is fine if you don't mind waiting.",
                             download_model if all(have.values()) else None))
+
+    if DRAFT_MODEL and DRAFT_MODEL != MODEL:  # not a gap: it is simply fetched the first time it is loaded
+        with term.step("draft model", width=LABEL) as s:
+            if _cached_model(DRAFT_MODEL):
+                s.ok(DRAFT_MODEL, "already downloaded")
+            else:
+                s.warn(DRAFT_MODEL, f"not downloaded ({_size_hint(DRAFT_MODEL)}); fetched automatically on first use")
 
     with term.step("answer judge", width=LABEL) as s:
         env = judge_mod.API_KEY_ENV

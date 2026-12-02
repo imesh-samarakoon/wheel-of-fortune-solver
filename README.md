@@ -107,7 +107,7 @@ python play.py                        # one of the 101 bundled puzzles, at rando
 python play.py 42                     # puzzle 42
 python play.py "DOUBLE DUTCH"         # by part of its answer
 python play.py --list                 # all 101, as boards, no spoilers
-python play.py --batch 10 --quiet     # ten puzzles, one line each
+python play.py --batch 10             # ten puzzles: a row each, then the averages
 python play.py --verbose              # every answer and letter probability behind each turn
 ```
 
